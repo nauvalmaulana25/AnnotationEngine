@@ -219,6 +219,14 @@ dialog.close()
 aa.grounding_dino_mode = lambda: "local"
 dialog = aa.AutoAnnotateDialog()
 check("local mode enables all-images scope", dialog.gdino_scope.isEnabled())
+check("local mode offers a disabled selected-images scope",
+      [dialog.gdino_scope.itemData(i)
+       for i in range(dialog.gdino_scope.count())]
+      == [aa.YOLO_SCOPE_CURRENT, aa.YOLO_SCOPE_SELECTED,
+          aa.YOLO_SCOPE_ALL]
+      and not dialog.gdino_scope.model().item(1).isEnabled(),
+      [dialog.gdino_scope.itemData(i)
+       for i in range(dialog.gdino_scope.count())])
 dialog.close()
 
 # Prompt parsing + emission

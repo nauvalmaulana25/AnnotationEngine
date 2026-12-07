@@ -3,7 +3,7 @@ AnnotationEngine Desktop - Custom Annotation Canvas (extends LabelMe Canvas)
 """
 import os
 import typing
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -768,7 +768,8 @@ class AnnotationCanvas(LabelMeCanvas):
     # ------------------------------------------------------------------
     # Shape <-> LabelMe JSON conversion
     # ------------------------------------------------------------------
-    def _shapeToDict(self, shape) -> dict:
+    @staticmethod
+    def _shapeToDict(shape) -> dict:
         """Convert a LabelMe Shape to a LabelMe JSON-compatible dictionary."""
         if hasattr(shape, "to_dict"):
             try:
@@ -794,7 +795,8 @@ class AnnotationCanvas(LabelMeCanvas):
             "mask": None,
         }
 
-    def _dictToShape(self, shape_data: dict):
+    @staticmethod
+    def _dictToShape(shape_data: dict):
         """Build a LabelMe 7.x Shape from LabelMe JSON shape data."""
         points = shape_data.get("points") or []
         points_array = np.asarray(points, dtype=np.float64).reshape(-1, 2)
@@ -1260,6 +1262,46 @@ class AnnotationCanvas(LabelMeCanvas):
         self._commitShapes(new_shapes, select=[merged])
         return True
 
+    def canConvertSelectedTo(self, target: str) -> bool:
+        """Whether the selection holds anything convertible to ``target``.
+
+        Mirrors the check the Convert To submenu uses, so a toolbar button can
+        enable itself without duplicating LabelMe's conversion rules.
+        """
+        if convert_blocker is None:
+            return False
+        selected = list(getattr(self, "selected_shapes", []) or [])
+        sources = [shape for shape in selected if shape.shape_type != target]
+        if not sources:
+            return False
+        try:
+            return convert_blocker(
+                shapes=selected, target=target, image_size=self._imageSize()
+            ) is None
+        except Exception:
+            return False
+
+    def reorderSelectedShapes(self, to_front: bool = True) -> bool:
+        """Move the selected shapes to the top or bottom of the z-order.
+
+        One undoable edit, so a mis-ordered stack is a single Ctrl+Z away from
+        its previous arrangement.
+        """
+        selected = list(getattr(self, "selected_shapes", []) or [])
+        if not selected or len(selected) == len(self.shapes):
+            return False
+
+        chosen = set(id(shape) for shape in selected)
+        moved = [shape for shape in self.shapes if id(shape) in chosen]
+        rest = [shape for shape in self.shapes if id(shape) not in chosen]
+        # Index 0 is the bottom layer and the last shape draws on top, so
+        # "front" appends while "back" prepends.
+        new_shapes = rest + moved if to_front else moved + rest
+        if [id(s) for s in new_shapes] == [id(s) for s in self.shapes]:
+            return False
+        self._commitShapes(new_shapes, select=moved)
+        return True
+
     def convertSelectedShapes(self, target: str) -> bool:
         """Convert the selected shapes to another shape type."""
         if convert_shape is None or convert_blocker is None:
@@ -1310,6 +1352,122 @@ class AnnotationCanvas(LabelMeCanvas):
         ]
         self._commitShapes(new_shapes, select=converted_shapes)
         return True
+
+    # ------------------------------------------------------------------
+    # Bulk conversion on plain shape dicts
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _convertibleShapeDict(shape: dict, target: str, labels=None):
+        """Return the ``Shape`` for ``shape`` when it should be converted.
+
+        ``None`` means the shape is left alone. Reusing LabelMe's own
+        ``convert_blocker`` keeps bulk conversion identical to the right-click
+        Convert To action, including its locked and wrong-type rules.
+        """
+        if convert_shape is None or convert_blocker is None:
+            return None
+        if (shape.get('shape_type') or '') == target:
+            # Already the target type: not an error, just nothing to do.
+            return None
+        if labels is not None and (shape.get('label') or '') not in labels:
+            return None
+        try:
+            source = AnnotationCanvas._dictToShape(shape)
+        except Exception:
+            return None
+        try:
+            if convert_blocker(shapes=[source], target=target, image_size=None):
+                return None
+        except Exception:
+            return None
+        return source
+
+    @staticmethod
+    def _shouldConvert(
+        shape: dict, target: str, labels, indices, position: int
+    ) -> bool:
+        """Whether ``shape`` is in scope for a bulk conversion."""
+        if (shape.get('shape_type') or '') == target:
+            return False
+        if labels is not None and (shape.get('label') or '') not in labels:
+            return False
+        if indices is not None and position not in indices:
+            return False
+        return True
+
+    @staticmethod
+    def countConvertibleShapeDicts(
+        shapes_data: List[dict],
+        target: str = "rectangle",
+        labels=None,
+        indices=None,
+    ) -> Tuple[int, int]:
+        """Return ``(convertible, skipped)`` for a plain shape list.
+
+        "Skipped" counts shapes the user probably meant to convert but cannot:
+        points, lines and locked shapes. Shapes already of the target type are
+        ignored entirely, so re-running is not reported as a failure.
+        ``indices`` restricts the run to those positions in the list.
+        """
+        if convert_blocker is None:
+            return (0, 0)
+        convertible = 0
+        skipped = 0
+        for position, shape in enumerate(shapes_data or []):
+            if not AnnotationCanvas._shouldConvert(
+                shape, target, labels, indices, position
+            ):
+                continue
+            if AnnotationCanvas._convertibleShapeDict(
+                shape, target, labels
+            ) is not None:
+                convertible += 1
+            else:
+                skipped += 1
+        return (convertible, skipped)
+
+    @staticmethod
+    def convertShapeDicts(
+        shapes_data: List[dict],
+        target: str = "rectangle",
+        labels=None,
+        indices=None,
+    ) -> Tuple[List[dict], int, int]:
+        """Convert matching shape dicts to ``target``.
+
+        Returns ``(shapes, converted, skipped)``. The input list is not
+        modified; un-convertible shapes are returned unchanged so callers can
+        write the result back verbatim. ``indices`` restricts the run to those
+        positions in the list.
+        """
+        converted = 0
+        skipped = 0
+        output: List[dict] = []
+        for position, shape in enumerate(shapes_data or []):
+            if not AnnotationCanvas._shouldConvert(
+                shape, target, labels, indices, position
+            ):
+                output.append(shape)
+                continue
+            source = AnnotationCanvas._convertibleShapeDict(
+                shape, target, labels
+            )
+            if source is None:
+                skipped += 1
+                output.append(shape)
+                continue
+            try:
+                produced = convert_shape(
+                    shape=source, target=target, image_size=None, detail=None,
+                )
+            except Exception:
+                skipped += 1
+                output.append(shape)
+                continue
+            for item in produced:
+                output.append(AnnotationCanvas._shapeToDict(item))
+            converted += 1
+        return (output, converted, skipped)
 
     def _askConversionDetail(self, target: str, sources, image_size) -> Optional[int]:
         """Ask for the polygon detail a lossy conversion needs."""

@@ -68,6 +68,10 @@ class SSHClient:
         self.key_file = key_file
         self._client = None
         self._sftp = None
+        # Directories already confirmed on this connection. A sync pushes many
+        # files into the same folder, and re-``stat``ing every path component
+        # per file dominates the transfer time on a high-latency link.
+        self._known_dirs: set = set()
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -91,6 +95,7 @@ class SSHClient:
             client.connect(**params)
             self._client = client
             self._sftp = client.open_sftp()
+            self._known_dirs.clear()
         except Exception as exc:  # paramiko raises many exception types
             raise SSHConnectionError(str(exc)) from exc
         return self
@@ -108,6 +113,7 @@ class SSHClient:
                 pass
         self._sftp = None
         self._client = None
+        self._known_dirs.clear()
 
     def __enter__(self):
         return self.connect()
@@ -158,21 +164,62 @@ class SSHClient:
                 pass
             return False
 
-    def upload(self, local_path, remote_path: str) -> bool:
-        """Upload ``local_path`` to ``remote_path`` (atomic via ``.part``)."""
+    def list_files(self, remote_dir: str) -> dict:
+        """Return ``{filename: size}`` for regular files directly in a dir.
+
+        One round trip lists the whole folder, which lets callers decide which
+        files actually need uploading without a ``stat`` per file.
+        """
+        self._ensure()
+        try:
+            entries = self._sftp.listdir_attr(remote_dir)
+        except IOError:
+            return {}
+        return {
+            entry.filename: int(entry.st_size or 0)
+            for entry in entries
+            if not _is_dir(entry)
+        }
+
+    def upload(self, local_path, remote_path: str, callback=None) -> bool:
+        """Upload ``local_path`` to ``remote_path`` (atomic via ``.part``).
+
+        ``callback`` is paramiko's ``(transferred, total)`` hook, used to show
+        byte-level progress for large files. A cancellation raises
+        ``InterruptedError`` from that callback and is re-raised rather than
+        reported as a failed transfer.
+        """
         self._ensure()
         remote_dir = posixpath.dirname(remote_path)
         if remote_dir:
             self._mkdirs(remote_dir)
         partial = remote_path + ".part"
         try:
-            self._sftp.put(str(local_path), partial)
+            if callback is None:
+                self._sftp.put(str(local_path), partial)
+            else:
+                self._sftp.put(str(local_path), partial, callback=callback)
+            # posix_rename replaces an existing file in one step. Fall back to
+            # remove + rename for servers that do not implement the extension.
+            posix_rename = getattr(self._sftp, "posix_rename", None)
+            if posix_rename is not None:
+                try:
+                    posix_rename(partial, remote_path)
+                    return True
+                except Exception:
+                    pass
             try:
                 self._sftp.remove(remote_path)
             except IOError:
                 pass
             self._sftp.rename(partial, remote_path)
             return True
+        except InterruptedError:
+            try:
+                self._sftp.remove(partial)
+            except Exception:
+                pass
+            raise
         except Exception:
             try:
                 self._sftp.remove(partial)
@@ -190,11 +237,15 @@ class SSHClient:
             if not part:
                 continue
             current = posixpath.join(current, part) if current else part
+            if current in self._known_dirs:
+                continue
             try:
                 self._sftp.stat(current)
+                self._known_dirs.add(current)
             except IOError:
                 try:
                     self._sftp.mkdir(current)
+                    self._known_dirs.add(current)
                 except IOError:
                     pass
 

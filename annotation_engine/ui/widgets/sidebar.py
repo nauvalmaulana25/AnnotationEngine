@@ -78,6 +78,13 @@ class SidebarWidget(QWidget):
     def getSelectedImageIds(self) -> List[int]:
         """Get selected image IDs."""
         return self.image_grid.getSelectedImageIds()
+
+    def setSelectMode(self, enabled: bool):
+        """Click-to-toggle image selection mode on the grid."""
+        self.image_grid.setSelectMode(enabled)
+
+    def isSelectMode(self) -> bool:
+        return self.image_grid.isSelectMode()
     
     def setSelectedIndices(self, indices: List[int]):
         """Set selected indices."""

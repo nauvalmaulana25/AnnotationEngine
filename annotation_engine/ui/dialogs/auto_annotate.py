@@ -10,7 +10,8 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QComboBox, QDoubleSpinBox,
     QTabWidget, QWidget, QProgressBar, QHBoxLayout,
     QSpinBox, QCheckBox, QMessageBox, QFrame, QScrollArea,
-    QFileDialog
+    QFileDialog, QListWidget, QListWidgetItem, QAbstractItemView,
+    QStyle, QStyleOptionViewItem
 )
 from PySide6.QtCore import Qt, QSettings, Signal, Slot
 
@@ -21,24 +22,213 @@ from annotation_engine.services.device import (
     resolve_device,
 )
 from annotation_engine.services.model_manager import (
+    YOLO_PRESET_SIZES,
+    YOLO_PRESET_URLS,
     list_yolo_models,
+    list_yoloe_models,
     mobile_sam_status,
+    yolo_model_path,
+    yoloe_model_status,
+    yoloe_text_encoder_status,
+    yoloe_text_variant,
 )
 from annotation_engine.services.grounding_dino import grounding_dino_mode
+from annotation_engine.services.keypoint_references import (
+    detect_keypoint_pairs,
+    objects_for_prompts,
+    objects_with_keypoints,
+    reference_summary,
+)
 
 # Box sources offered on the MobileSAM tab.
 BOX_SOURCE_EXISTING = "existing"
+BOX_SOURCE_SELECTED = "selected"
 BOX_SOURCE_ALL = "all"
 
 # Image scope offered on the YOLO tab.
 YOLO_SCOPE_CURRENT = "current"
+YOLO_SCOPE_SELECTED = "selected"
 YOLO_SCOPE_ALL = "all"
+
+# YOLO-E can return masks (its strength) or plain boxes.
+YOLOE_OUTPUT_POLYGON = "polygon"
+YOLOE_OUTPUT_RECTANGLE = "rectangle"
 
 # Height cap for the label checklist; projects can have many labels.
 LABEL_LIST_MAX_HEIGHT = 130
 
 # Settings key holding the last chosen inference device.
 DEVICE_SETTING_KEY = "auto_annotate/device"
+# Last chosen image scope for the keypoint tab.
+KEYPOINT_SCOPE_SETTING_KEY = "auto_annotate/keypoint_scope"
+# Ticked reference images, per project, for the keypoint and YOLO-E tabs.
+KEYPOINT_REFERENCES_SETTING_KEY = "auto_annotate/keypoint_references/{project_id}"
+YOLOE_REFERENCES_SETTING_KEY = "auto_annotate/yoloe_references/{project_id}"
+# Whether mirrored keypoint labels (left_eye/right_eye) are assigned by side.
+KEYPOINT_PAIRS_SETTING_KEY = "auto_annotate/keypoint_pairs/{project_id}"
+
+
+def reference_label(candidate: dict) -> str:
+    """Row text for a reference image: name plus readiness."""
+    name = candidate.get("filename") or str(candidate.get("image_id"))
+    return f"{name} — {reference_summary(candidate)}"
+
+
+def load_reference_ids(key: str) -> List[int]:
+    """Read a comma-separated image-id list from ``QSettings``."""
+    if not key:
+        return []
+    raw = QSettings().value(key, "")
+    if raw in (None, ""):
+        return []
+    values = raw if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    image_ids = []
+    for value in values:
+        try:
+            image_ids.append(int(str(value).strip()))
+        except (TypeError, ValueError):
+            continue
+    return image_ids
+
+
+def store_reference_ids(key: str, image_ids: List[int]) -> None:
+    """Persist the ticked reference ids for the next dialog open."""
+    if not key:
+        return
+    QSettings().setValue(key, ",".join(str(int(i)) for i in image_ids))
+
+
+class ReferenceListWidget(QListWidget):
+    """Checkable list of reference images shared by the YOLO-E and keypoint tabs.
+
+    The checkbox decides whether an image feeds the model, while the current
+    row decides which image "Annotate…" opens.  Keeping the two separate is
+    what makes few-shot usable: several images can be ticked, but only one is
+    highlighted for editing.
+    """
+
+    checkedChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._candidates = {}
+        self.setMinimumWidth(320)
+        self.setMaximumHeight(110)
+        self.setUniformItemSizes(True)
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.setToolTip(
+            "Tick every image to use as a reference. Click a row to highlight "
+            "it for Annotate…"
+        )
+        self.itemChanged.connect(self._onItemChanged)
+
+    def _onItemChanged(self, _item):
+        self.checkedChanged.emit()
+
+    def mouseReleaseEvent(self, event):
+        """Toggle a row's checkbox when the click misses the tiny indicator."""
+        item = self.itemAt(event.position().toPoint())
+        if item is not None:
+            option = QStyleOptionViewItem()
+            option.initFrom(self)
+            option.rect = self.visualItemRect(item)
+            option.features |= (
+                QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+            )
+            indicator = self.style().subElementRect(
+                QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, self
+            )
+            if not indicator.contains(event.position().toPoint()):
+                item.setCheckState(
+                    Qt.CheckState.Unchecked
+                    if item.checkState() == Qt.CheckState.Checked
+                    else Qt.CheckState.Checked
+                )
+        super().mouseReleaseEvent(event)
+
+    def setCandidates(self, candidates, checked_ids=None):
+        """Rebuild the list; keep the previous ticks unless told otherwise."""
+        previous = self.checkedIds()
+        wanted = set(previous if checked_ids is None else checked_ids)
+        self._candidates = {
+            int(candidate["image_id"]): candidate
+            for candidate in (candidates or [])
+        }
+        self.blockSignals(True)
+        self.clear()
+        for candidate in candidates or []:
+            image_id = int(candidate["image_id"])
+            item = QListWidgetItem(reference_label(candidate))
+            item.setData(Qt.UserRole, image_id)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.Checked if image_id in wanted else Qt.Unchecked
+            )
+            self.addItem(item)
+        self.blockSignals(False)
+        self.checkedChanged.emit()
+
+    def checkedIds(self) -> List[int]:
+        return [
+            int(self.item(index).data(Qt.UserRole))
+            for index in range(self.count())
+            if self.item(index).checkState() == Qt.Checked
+        ]
+
+    def checkedCandidates(self) -> List[dict]:
+        return [
+            self._candidates[image_id]
+            for image_id in self.checkedIds()
+            if image_id in self._candidates
+        ]
+
+    def currentCandidate(self) -> Optional[dict]:
+        item = self.currentItem()
+        if item is None:
+            return None
+        return self._candidates.get(int(item.data(Qt.UserRole)))
+
+    def setCheckedIds(self, image_ids, emit: bool = True) -> None:
+        wanted = {int(image_id) for image_id in image_ids}
+        self.blockSignals(True)
+        for index in range(self.count()):
+            item = self.item(index)
+            item.setCheckState(
+                Qt.Checked
+                if int(item.data(Qt.UserRole)) in wanted
+                else Qt.Unchecked
+            )
+        self.blockSignals(False)
+        if emit:
+            self.checkedChanged.emit()
+
+    def checkAll(self, predicate=None) -> None:
+        """Tick every row, or every row satisfying ``predicate``."""
+        self.blockSignals(True)
+        for index in range(self.count()):
+            item = self.item(index)
+            candidate = self._candidates.get(int(item.data(Qt.UserRole)))
+            if predicate is not None and not (
+                candidate and predicate(candidate)
+            ):
+                continue
+            item.setCheckState(Qt.Checked)
+        self.blockSignals(False)
+        self.checkedChanged.emit()
+
+    def clearChecks(self) -> None:
+        self.setCheckedIds([])
+
+    def selectFirstChecked(self) -> None:
+        """Highlight the first ticked row so Annotate… has a target."""
+        for index in range(self.count()):
+            item = self.item(index)
+            if item.checkState() == Qt.Checked:
+                self.setCurrentItem(item)
+                self.scrollToItem(item)
+                return
+        if self.count() and self.currentItem() is None:
+            self.setCurrentRow(0)
 
 
 class AutoAnnotateDialog(QDialog):
@@ -48,26 +238,56 @@ class AutoAnnotateDialog(QDialog):
     runGroundingDINO = Signal(dict)
     runMobileSAM = Signal(dict)
     downloadMobileSAM = Signal()
-    runDINOv2 = Signal(dict)
+    runKeypoints = Signal(dict)
+    annotateReference = Signal(int)
     runYolo = Signal(dict)
     loadYoloModel = Signal(dict)
+    runYoloe = Signal(dict)
+    downloadYoloeModel = Signal(dict)
+    downloadYoloeTextEncoder = Signal(dict)
     
     def __init__(self, parent=None, project_id=None, selected_images=None,
-                 labels=None, annotated_count=None):
+                 labels=None, annotated_count=None, reference_candidates=None,
+                 initial_tab=None, reference_image_id=None):
         super().__init__(parent)
         
         self.project_id = project_id
         self.selected_images = selected_images or []
         self.labels = list(labels or [])
         self.annotated_count = annotated_count
+        self.reference_candidates = list(reference_candidates or [])
+        self.initial_tab = initial_tab
+        self.reference_image_id = reference_image_id
+        self._keypoint_references_key = (
+            KEYPOINT_REFERENCES_SETTING_KEY.format(project_id=project_id)
+            if project_id is not None else ""
+        )
+        self._yoloe_references_key = (
+            YOLOE_REFERENCES_SETTING_KEY.format(project_id=project_id)
+            if project_id is not None else ""
+        )
+        self._keypoint_pairs_key = (
+            KEYPOINT_PAIRS_SETTING_KEY.format(project_id=project_id)
+            if project_id is not None else ""
+        )
+        self._yoloe_running = False
+        self._keypoints_running = False
+        self._yoloe_model_present = False
+        self._yoloe_encoder_present = False
+        self._yoloe_reference_ready = False
         
         self.setWindowTitle("Auto Annotate")
         self.setModal(True)
-        self.resize(800, 620)
+        self.resize(800, 680)
         
         self.setupUI()
         self.refreshModelStatus()
         self._refreshYoloModels()
+        self._refreshYoloeModels()
+        self._refreshKeypointModels()
+        self._refreshReferenceCombos()
+        self._onYoloeModeChanged()
+        self._onKeypointLocalizerChanged()
     
     # ------------------------------------------------------------------
     # Device selection
@@ -185,6 +405,7 @@ class AutoAnnotateDialog(QDialog):
         layout = QVBoxLayout(self)
         
         tabs = QTabWidget()
+        self.tabs = tabs
         
         # Grounding DINO tab
         gdino_tab = QWidget()
@@ -213,8 +434,7 @@ class AutoAnnotateDialog(QDialog):
         gdino_layout.addRow("Confidence:", self.gdino_threshold)
         
         self.gdino_scope = QComboBox()
-        self.gdino_scope.addItem("Current image", YOLO_SCOPE_CURRENT)
-        self.gdino_scope.addItem("All images", YOLO_SCOPE_ALL)
+        self._addImageScopes(self.gdino_scope, "All images")
         if self.gdino_mode == "cloud":
             # Cloud offloads one image at a time.
             self.gdino_scope.setEnabled(False)
@@ -238,12 +458,184 @@ class AutoAnnotateDialog(QDialog):
         
         tabs.addTab(gdino_tab, "Grounding DINO")
         
+        # YOLO-E tab (open-vocabulary detection + segmentation)
+        yoloe_tab = QWidget()
+        yoloe_layout = QFormLayout(yoloe_tab)
+        
+        yoloe_model_row = QWidget()
+        yoloe_model_row_layout = QHBoxLayout(yoloe_model_row)
+        yoloe_model_row_layout.setContentsMargins(0, 0, 0, 0)
+        
+        self.yoloe_model_combo = QComboBox()
+        self.yoloe_model_combo.setMinimumWidth(240)
+        self.yoloe_model_combo.currentIndexChanged.connect(
+            self.refreshYoloeStatus
+        )
+        yoloe_model_row_layout.addWidget(self.yoloe_model_combo, 1)
+        
+        self.yoloe_browse_btn = QPushButton("Browse…")
+        self.yoloe_browse_btn.clicked.connect(self._onYoloeBrowse)
+        yoloe_model_row_layout.addWidget(self.yoloe_browse_btn)
+        
+        self.yoloe_download_model_btn = QPushButton("Download")
+        self.yoloe_download_model_btn.setToolTip(
+            "Fetch the selected checkpoint into the models folder"
+        )
+        self.yoloe_download_model_btn.clicked.connect(
+            self._emitDownloadYoloeModel
+        )
+        yoloe_model_row_layout.addWidget(self.yoloe_download_model_btn)
+        
+        yoloe_layout.addRow("Model:", yoloe_model_row)
+        
+        self.yoloe_model_status = QLabel("")
+        self.yoloe_model_status.setStyleSheet("color: #6b7280; font-size: 12px;")
+        self.yoloe_model_status.setWordWrap(True)
+        yoloe_layout.addRow("", self.yoloe_model_status)
+        
+        self.yoloe_encoder_row = QWidget()
+        encoder_row_layout = QHBoxLayout(self.yoloe_encoder_row)
+        encoder_row_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.yoloe_encoder_status = QLabel("")
+        self.yoloe_encoder_status.setStyleSheet("color: #6b7280; font-size: 12px;")
+        self.yoloe_encoder_status.setWordWrap(True)
+        encoder_row_layout.addWidget(self.yoloe_encoder_status, 1)
+
+        self.yoloe_download_encoder_btn = QPushButton("Download")
+        self.yoloe_download_encoder_btn.setToolTip(
+            "YOLO-E needs a MobileCLIP text encoder for text prompts"
+        )
+        self.yoloe_download_encoder_btn.clicked.connect(
+            self._emitDownloadYoloeEncoder
+        )
+        encoder_row_layout.addWidget(self.yoloe_download_encoder_btn)
+
+        self.yoloe_encoder_label = QLabel("Text encoder:")
+        yoloe_layout.addRow(self.yoloe_encoder_label, self.yoloe_encoder_row)
+
+        self.yoloe_prompt_mode = QComboBox()
+        self.yoloe_prompt_mode.addItem("Text prompts", "text")
+        self.yoloe_prompt_mode.addItem("Visual reference", "visual")
+        self.yoloe_prompt_mode.currentIndexChanged.connect(
+            self._onYoloeModeChanged
+        )
+        yoloe_layout.addRow("Prompt source:", self.yoloe_prompt_mode)
+
+        self.yoloe_reference_row = QWidget()
+        reference_row_layout = QVBoxLayout(self.yoloe_reference_row)
+        reference_row_layout.setContentsMargins(0, 0, 0, 0)
+
+        # Several references can be ticked: SAVPE averages their embeddings,
+        # which is the few-shot path the visual prompt mode is for.
+        self.yoloe_reference_list = ReferenceListWidget()
+        self.yoloe_reference_list.checkedChanged.connect(
+            self._onYoloeReferencesChanged
+        )
+        self.yoloe_reference_list.currentItemChanged.connect(
+            self._updateYoloeReferenceStatus
+        )
+        reference_row_layout.addWidget(self.yoloe_reference_list)
+
+        reference_buttons = QHBoxLayout()
+        reference_buttons.setContentsMargins(0, 0, 0, 0)
+        for text, slot in (
+            ("All", lambda: self._bulkCheck(self.yoloe_reference_list)),
+            ("Ready", lambda: self._bulkCheck(
+                self.yoloe_reference_list, objects_for_prompts
+            )),
+            ("None", self.yoloe_reference_list.clearChecks),
+        ):
+            button = QPushButton(text)
+            button.setMaximumWidth(64)
+            button.clicked.connect(slot)
+            reference_buttons.addWidget(button)
+
+        self.yoloe_annotate_btn = QPushButton("Annotate…")
+        self.yoloe_annotate_btn.setToolTip(
+            "Open the highlighted image in the canvas and draw its "
+            "objects/keypoints"
+        )
+        self.yoloe_annotate_btn.clicked.connect(
+            self._emitAnnotateYoloeReference
+        )
+        reference_buttons.addWidget(self.yoloe_annotate_btn)
+        reference_buttons.addStretch(1)
+        reference_row_layout.addLayout(reference_buttons)
+
+        self.yoloe_reference_label = QLabel("References:")
+        yoloe_layout.addRow(
+            self.yoloe_reference_label, self.yoloe_reference_row
+        )
+
+        self.yoloe_reference_status = QLabel("")
+        self.yoloe_reference_status.setStyleSheet(
+            "color: #6b7280; font-size: 12px;"
+        )
+        self.yoloe_reference_status.setWordWrap(True)
+        yoloe_layout.addRow("", self.yoloe_reference_status)
+
+        self.yoloe_prompt_row = QWidget()
+        prompt_row_layout = QHBoxLayout(self.yoloe_prompt_row)
+        prompt_row_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.yoloe_prompt = QLineEdit()
+        self.yoloe_prompt.setPlaceholderText(
+            "e.g., wheel, door, person (comma-separated)"
+        )
+        self.yoloe_prompt.textChanged.connect(self._updateYoloeRunState)
+        prompt_row_layout.addWidget(self.yoloe_prompt, 1)
+        
+        self.yoloe_use_labels_btn = QPushButton("Use project labels")
+        self.yoloe_use_labels_btn.setToolTip(
+            "Fill the prompt box with this project's label list"
+        )
+        self.yoloe_use_labels_btn.clicked.connect(self._useProjectLabels)
+        prompt_row_layout.addWidget(self.yoloe_use_labels_btn)
+
+        self.yoloe_prompt_label = QLabel("Prompts:")
+        yoloe_layout.addRow(self.yoloe_prompt_label, self.yoloe_prompt_row)
+        
+        self.yoloe_output = QComboBox()
+        self.yoloe_output.addItem("Polygons (masks)", YOLOE_OUTPUT_POLYGON)
+        self.yoloe_output.addItem("Rectangles (boxes)", YOLOE_OUTPUT_RECTANGLE)
+        yoloe_layout.addRow("Output:", self.yoloe_output)
+        
+        self.yoloe_conf = QDoubleSpinBox()
+        self.yoloe_conf.setRange(0.0, 1.0)
+        self.yoloe_conf.setValue(0.25)
+        self.yoloe_conf.setSingleStep(0.05)
+        yoloe_layout.addRow("Confidence:", self.yoloe_conf)
+        
+        self.yoloe_iou = QDoubleSpinBox()
+        self.yoloe_iou.setRange(0.0, 1.0)
+        self.yoloe_iou.setValue(0.45)
+        self.yoloe_iou.setSingleStep(0.05)
+        yoloe_layout.addRow("IoU:", self.yoloe_iou)
+        
+        self.yoloe_scope = QComboBox()
+        self._addImageScopes(self.yoloe_scope, "All project images")
+        yoloe_layout.addRow("Images:", self.yoloe_scope)
+        
+        self.yoloe_btn = QPushButton("Run YOLO-E")
+        self.yoloe_btn.setEnabled(False)
+        self.yoloe_btn.clicked.connect(self._emitRunYoloe)
+        yoloe_layout.addRow(self.yoloe_btn)
+        
+        tabs.addTab(yoloe_tab, "YOLO-E")
+        
         # MobileSAM tab
         sam_tab = QWidget()
         sam_layout = QFormLayout(sam_tab)
         
         self.sam_source = QComboBox()
         self.sam_source.addItem("Boxes in the current image", BOX_SOURCE_EXISTING)
+        self._addScopeItem(
+            self.sam_source,
+            f"Boxes in selected images ({len(self.selected_images)})",
+            BOX_SOURCE_SELECTED,
+            bool(self.selected_images),
+        )
         self.sam_source.addItem(self._allImagesText(), BOX_SOURCE_ALL)
         self.sam_source.setToolTip(
             "Which images supply the box prompts that MobileSAM segments"
@@ -376,8 +768,7 @@ class AutoAnnotateDialog(QDialog):
         yolo_layout.addRow("IoU:", self.yolo_iou)
         
         self.yolo_scope = QComboBox()
-        self.yolo_scope.addItem("Current image", YOLO_SCOPE_CURRENT)
-        self.yolo_scope.addItem("All project images", YOLO_SCOPE_ALL)
+        self._addImageScopes(self.yolo_scope, "All project images")
         yolo_layout.addRow("Images:", self.yolo_scope)
         
         self.yolo_btn = QPushButton("Run YOLO")
@@ -387,32 +778,239 @@ class AutoAnnotateDialog(QDialog):
         
         tabs.addTab(yolo_tab, "YOLO")
         
-        # DINOv2 tab
-        dinov2_tab = QWidget()
-        dinov2_layout = QFormLayout(dinov2_tab)
-        
-        self.dinov2_ref_label = QLabel("Reference images with keypoints:")
-        dinov2_layout.addRow(self.dinov2_ref_label)
-        
-        self.dinov2_threshold = QDoubleSpinBox()
-        self.dinov2_threshold.setRange(0.1, 1.0)
-        self.dinov2_threshold.setValue(0.4)
-        dinov2_layout.addRow("Similarity:", self.dinov2_threshold)
-        
-        self.dinov2_consensus = QSpinBox()
-        self.dinov2_consensus.setRange(1, 10)
-        self.dinov2_consensus.setValue(2)
-        dinov2_layout.addRow("Consensus Votes:", self.dinov2_consensus)
-        
-        dinov2_btn = QPushButton("Run DINOv2 Keypoint")
-        dinov2_btn.clicked.connect(lambda: self.runDINOv2.emit(self._payload({
-            'similarity_threshold': self.dinov2_threshold.value(),
-            'consensus_votes': self.dinov2_consensus.value(),
-            'image_ids': self.selected_images
-        })))
-        dinov2_layout.addRow(dinov2_btn)
-        
-        tabs.addTab(dinov2_tab, "DINOv2 Keypoint")
+        # Keypoints tab (YOLO-E localisation + centroid / DINOv2 transfer)
+        keypoints_tab = QWidget()
+        self.keypoints_tab = keypoints_tab
+        keypoints_layout = QFormLayout(keypoints_tab)
+
+        self.keypoint_localizer = QComboBox()
+        self.keypoint_localizer.addItem("YOLO-E text prompts", "text")
+        self.keypoint_localizer.addItem("YOLO-E visual reference", "visual")
+        self.keypoint_localizer.addItem(
+            "Already-drawn objects (no detection)", "existing"
+        )
+        self.keypoint_localizer.currentIndexChanged.connect(
+            self._onKeypointLocalizerChanged
+        )
+        keypoints_layout.addRow("Localize with:", self.keypoint_localizer)
+
+        self.keypoint_localizer_hint = QLabel("")
+        self.keypoint_localizer_hint.setWordWrap(True)
+        self.keypoint_localizer_hint.setStyleSheet(
+            "color: #6b7280; font-size: 12px;"
+        )
+        keypoints_layout.addRow("", self.keypoint_localizer_hint)
+
+        self.keypoint_model_row = QWidget()
+        keypoint_model_layout = QHBoxLayout(self.keypoint_model_row)
+        keypoint_model_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.keypoint_model_combo = QComboBox()
+        self.keypoint_model_combo.setMinimumWidth(260)
+        keypoint_model_layout.addWidget(self.keypoint_model_combo, 1)
+
+        self.keypoint_browse_btn = QPushButton("Browse…")
+        self.keypoint_browse_btn.clicked.connect(self._onKeypointBrowse)
+        keypoint_model_layout.addWidget(self.keypoint_browse_btn)
+
+        self.keypoint_model_label = QLabel("YOLO-E model:")
+        keypoints_layout.addRow(
+            self.keypoint_model_label, self.keypoint_model_row
+        )
+
+        self.keypoint_prompt_row = QWidget()
+        keypoint_prompt_layout = QHBoxLayout(self.keypoint_prompt_row)
+        keypoint_prompt_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.keypoint_prompt = QLineEdit()
+        self.keypoint_prompt.setPlaceholderText(
+            "e.g., eye, lamp, wheel (comma-separated)"
+        )
+        self.keypoint_prompt.textChanged.connect(
+            self._updateKeypointRunState
+        )
+        keypoint_prompt_layout.addWidget(self.keypoint_prompt, 1)
+
+        self.keypoint_use_labels_btn = QPushButton("Use project labels")
+        self.keypoint_use_labels_btn.clicked.connect(
+            self._useProjectLabelsForKeypoints
+        )
+        keypoint_prompt_layout.addWidget(self.keypoint_use_labels_btn)
+
+        self.keypoint_prompt_label = QLabel("Prompts:")
+        keypoints_layout.addRow(
+            self.keypoint_prompt_label, self.keypoint_prompt_row
+        )
+
+        self.keypoint_reference_row = QWidget()
+        keypoint_reference_layout = QVBoxLayout(self.keypoint_reference_row)
+        keypoint_reference_layout.setContentsMargins(0, 0, 0, 0)
+
+        # Checkboxes, not a combo: DINOv2 averages several references, so the
+        # picker lets the user tick more than one annotated image.
+        self.keypoint_reference_list = ReferenceListWidget()
+        self.keypoint_reference_list.checkedChanged.connect(
+            self._onKeypointReferencesChanged
+        )
+        self.keypoint_reference_list.currentItemChanged.connect(
+            self._updateKeypointReferenceStatus
+        )
+        keypoint_reference_layout.addWidget(self.keypoint_reference_list)
+
+        keypoint_reference_buttons = QHBoxLayout()
+        keypoint_reference_buttons.setContentsMargins(0, 0, 0, 0)
+        for text, slot in (
+            ("All", lambda: self._bulkCheck(self.keypoint_reference_list)),
+            ("Objects", lambda: self._bulkCheck(
+                self.keypoint_reference_list, objects_for_prompts
+            )),
+            ("Points", lambda: self._bulkCheck(
+                self.keypoint_reference_list, objects_with_keypoints
+            )),
+            ("None", self.keypoint_reference_list.clearChecks),
+        ):
+            button = QPushButton(text)
+            button.setMaximumWidth(64)
+            button.clicked.connect(slot)
+            keypoint_reference_buttons.addWidget(button)
+
+        self.keypoint_annotate_btn = QPushButton("Annotate…")
+        self.keypoint_annotate_btn.setToolTip(
+            "Open the highlighted image and draw its objects/keypoints"
+        )
+        self.keypoint_annotate_btn.clicked.connect(
+            self._emitAnnotateKeypointReference
+        )
+        keypoint_reference_buttons.addWidget(self.keypoint_annotate_btn)
+        keypoint_reference_buttons.addStretch(1)
+        keypoint_reference_layout.addLayout(keypoint_reference_buttons)
+
+        self.keypoint_reference_label = QLabel("References:")
+        keypoints_layout.addRow(
+            self.keypoint_reference_label, self.keypoint_reference_row
+        )
+
+        self.keypoint_reference_status = QLabel("")
+        self.keypoint_reference_status.setStyleSheet(
+            "color: #6b7280; font-size: 12px;"
+        )
+        self.keypoint_reference_status.setWordWrap(True)
+        keypoints_layout.addRow("", self.keypoint_reference_status)
+
+        # Mirrored keypoints (left_eye/right_eye) cannot be separated by one
+        # argmax per label, so they are matched as a single class and the two
+        # peaks are labelled by the side of the object they land on.
+        self.keypoint_pair_row = QWidget()
+        keypoint_pair_layout = QVBoxLayout(self.keypoint_pair_row)
+        keypoint_pair_layout.setContentsMargins(0, 0, 0, 0)
+        self.keypoint_pair_toggle = QCheckBox(
+            "Assign left/right keypoints by side"
+        )
+        self.keypoint_pair_toggle.setChecked(self._loadKeypointPairing())
+        self.keypoint_pair_toggle.setToolTip(
+            "Left and right labels are matched as one class, then each point "
+            "is labelled by the half of the object it lands in. Turn this off "
+            "to give every label its own best match, which cannot tell the "
+            "two sides apart."
+        )
+        self.keypoint_pair_toggle.toggled.connect(
+            self._storeKeypointPairing
+        )
+        keypoint_pair_layout.addWidget(self.keypoint_pair_toggle)
+
+        self.keypoint_pair_hint = QLabel("")
+        self.keypoint_pair_hint.setWordWrap(True)
+        self.keypoint_pair_hint.setStyleSheet(
+            "color: #6b7280; font-size: 12px;"
+        )
+        keypoint_pair_layout.addWidget(self.keypoint_pair_hint)
+        keypoints_layout.addRow("", self.keypoint_pair_row)
+
+        self.keypoint_method = QComboBox()
+        self.keypoint_method.addItem("DINOv2 keypoint matching", "dinov2")
+        self.keypoint_method.addItem("Object mask centroid", "centroid")
+        self.keypoint_method.addItem("Both (centroid + DINOv2)", "both")
+        self.keypoint_method.currentIndexChanged.connect(
+            self._updateKeypointRunState
+        )
+        keypoints_layout.addRow("Keypoint method:", self.keypoint_method)
+
+        self.keypoint_centroid_label = QLineEdit("centroid")
+        self.keypoint_centroid_label.setToolTip(
+            "Label written on points produced by the mask-centroid path"
+        )
+        keypoints_layout.addRow(
+            "Centroid label:", self.keypoint_centroid_label
+        )
+
+        self.keypoint_similarity = QDoubleSpinBox()
+        self.keypoint_similarity.setRange(0.05, 0.99)
+        self.keypoint_similarity.setValue(0.35)
+        self.keypoint_similarity.setSingleStep(0.05)
+        self.keypoint_similarity.setToolTip(
+            "Minimum cosine similarity. Same-scene transfers often score "
+            "0.3–0.8, so 0.35 is a good starting point."
+        )
+        keypoints_layout.addRow(
+            "Similarity:", self.keypoint_similarity
+        )
+
+        self.keypoint_consensus = QSpinBox()
+        self.keypoint_consensus.setRange(1, 10)
+        self.keypoint_consensus.setValue(1)
+        keypoints_layout.addRow(
+            "Consensus votes:", self.keypoint_consensus
+        )
+
+        self.keypoint_margin = QSpinBox()
+        self.keypoint_margin.setRange(0, 80)
+        self.keypoint_margin.setValue(4)
+        self.keypoint_margin.setSuffix(" px")
+        keypoints_layout.addRow("Crop margin:", self.keypoint_margin)
+
+        self.keypoint_scope = QComboBox()
+        self._addImageScopes(self.keypoint_scope, "All project images")
+        # Keypoint transfer is meant for the whole sequence, so default to all
+        # images and remember the last explicit choice.  A remembered
+        # "selected" scope is unusable when the grid selection is empty, so
+        # fall back to all instead of showing a dead entry.
+        saved_scope = QSettings().value(
+            KEYPOINT_SCOPE_SETTING_KEY, YOLO_SCOPE_ALL
+        )
+        saved_index = self.keypoint_scope.findData(saved_scope)
+        saved_item = (
+            self.keypoint_scope.model().item(saved_index)
+            if saved_index >= 0 else None
+        )
+        if saved_item is not None and saved_item.isEnabled():
+            self.keypoint_scope.setCurrentIndex(saved_index)
+        else:
+            self.keypoint_scope.setCurrentIndex(
+                max(0, self.keypoint_scope.findData(YOLO_SCOPE_ALL))
+            )
+        self.keypoint_scope.currentIndexChanged.connect(
+            lambda *_: QSettings().setValue(
+                KEYPOINT_SCOPE_SETTING_KEY,
+                self.keypoint_scope.currentData(),
+            )
+        )
+        keypoints_layout.addRow("Images:", self.keypoint_scope)
+
+        self.keypoint_status = QLabel(
+            "DINOv2 downloads on first use when matching is selected."
+        )
+        self.keypoint_status.setStyleSheet(
+            "color: #9ca3af; font-size: 12px;"
+        )
+        self.keypoint_status.setWordWrap(True)
+        keypoints_layout.addRow("", self.keypoint_status)
+
+        self.keypoint_btn = QPushButton("Run keypoint transfer")
+        self.keypoint_btn.setEnabled(False)
+        self.keypoint_btn.clicked.connect(self._emitRunKeypoints)
+        keypoints_layout.addRow(self.keypoint_btn)
+
+        tabs.addTab(keypoints_tab, "Keypoints")
         
         layout.addWidget(tabs)
         
@@ -437,6 +1035,26 @@ class AutoAnnotateDialog(QDialog):
         
         layout.addLayout(buttons)
     
+    def _selectedImagesText(self) -> str:
+        """Label for the selected-images scope, with the live count."""
+        return f"Selected images ({len(self.selected_images)})"
+
+    def _addScopeItem(self, combo, text: str, value: str, enabled: bool = True):
+        """Add a scope entry, keeping unavailable ones visible but disabled."""
+        combo.addItem(text, value)
+        item = combo.model().item(combo.count() - 1)
+        if item is not None:
+            item.setEnabled(enabled)
+
+    def _addImageScopes(self, combo, all_text: str):
+        """Fill an Images combo: current, selected (if any), all."""
+        combo.addItem("Current image", YOLO_SCOPE_CURRENT)
+        self._addScopeItem(
+            combo, self._selectedImagesText(), YOLO_SCOPE_SELECTED,
+            bool(self.selected_images),
+        )
+        combo.addItem(all_text, YOLO_SCOPE_ALL)
+
     def _allImagesText(self) -> str:
         """Label for the all-images source, showing how many will run."""
         if self.annotated_count is None:
@@ -614,6 +1232,649 @@ class AutoAnnotateDialog(QDialog):
         self.yolo_browse_btn.setEnabled(not running)
         self.yolo_model_combo.setEnabled(not running)
     
+    # ------------------------------------------------------------------
+    # YOLO-E tab
+    # ------------------------------------------------------------------
+    def _refreshYoloeModels(self):
+        """Populate the YOLO-E dropdown with local files and presets."""
+        current = self.yoloe_model_combo.currentData()
+        local = list_yoloe_models()
+        present = {Path(p).name for p in local}
+
+        self.yoloe_model_combo.blockSignals(True)
+        self.yoloe_model_combo.clear()
+        for path in local:
+            self.yoloe_model_combo.addItem(os.path.basename(path), path)
+        # Offer the built-in presets even before they are downloaded, so the
+        # Download button has something to act on.
+        for name in YOLO_PRESET_URLS:
+            if name.startswith("yoloe") and name not in present:
+                self.yoloe_model_combo.addItem(
+                    f"{name} (download)", str(yolo_model_path(name))
+                )
+        if current:
+            index = self.yoloe_model_combo.findData(current)
+            if index >= 0:
+                self.yoloe_model_combo.setCurrentIndex(index)
+        self.yoloe_model_combo.blockSignals(False)
+        self.refreshYoloeStatus()
+    
+    def _currentYoloeModelPath(self) -> str:
+        return self.yoloe_model_combo.currentData() or ""
+    
+    def _currentYoloeTextVariant(self) -> str:
+        return yoloe_text_variant(Path(self._currentYoloeModelPath()).name)
+    
+    def refreshYoloeStatus(self, *args):
+        """Refresh checkpoint + text-encoder readiness and the Run button."""
+        path = self._currentYoloeModelPath()
+        name = Path(path).name if path else ""
+
+        if not path:
+            self._yoloe_model_present = False
+            self.yoloe_model_status.setText("No YOLO-E checkpoint selected")
+            self.yoloe_model_status.setStyleSheet(
+                "color: #f59e0b; font-size: 12px;"
+            )
+            self.yoloe_download_model_btn.setVisible(False)
+        else:
+            status = yoloe_model_status(path)
+            self._yoloe_model_present = bool(status["present"])
+            if self._yoloe_model_present:
+                size_mb = status["size"] / (1024 * 1024)
+                self.yoloe_model_status.setText(
+                    f"Checkpoint ready ({size_mb:.1f} MB)"
+                )
+                self.yoloe_model_status.setStyleSheet(
+                    "color: #22c55e; font-size: 12px;"
+                )
+                self.yoloe_download_model_btn.setVisible(False)
+            elif name in YOLO_PRESET_URLS:
+                expected = YOLO_PRESET_SIZES.get(name)
+                suffix = (
+                    f" ({expected / (1024 * 1024):.1f} MB)"
+                    if expected else ""
+                )
+                self.yoloe_model_status.setText(
+                    f"Checkpoint not downloaded{suffix}"
+                )
+                self.yoloe_model_status.setStyleSheet(
+                    "color: #f59e0b; font-size: 12px;"
+                )
+                self.yoloe_download_model_btn.setVisible(True)
+            else:
+                self.yoloe_model_status.setText(f"File not found: {path}")
+                self.yoloe_model_status.setStyleSheet(
+                    "color: #f59e0b; font-size: 12px;"
+                )
+                self.yoloe_download_model_btn.setVisible(False)
+
+        encoder = yoloe_text_encoder_status(self._currentYoloeTextVariant())
+        self._yoloe_encoder_present = bool(encoder["present"])
+        expected_mb = encoder["expected_size"] / (1024 * 1024)
+        if self._yoloe_encoder_present:
+            size_mb = encoder["size"] / (1024 * 1024)
+            self.yoloe_encoder_status.setText(
+                f"Ready ({size_mb:.0f} MB) · {Path(encoder['path']).name}"
+            )
+            self.yoloe_encoder_status.setStyleSheet(
+                "color: #22c55e; font-size: 12px;"
+            )
+            self.yoloe_download_encoder_btn.setVisible(False)
+        else:
+            self.yoloe_encoder_status.setText(
+                f"Not downloaded ({expected_mb:.0f} MB) · "
+                f"{Path(encoder['path']).name}"
+            )
+            self.yoloe_encoder_status.setStyleSheet(
+                "color: #f59e0b; font-size: 12px;"
+            )
+            self.yoloe_download_encoder_btn.setVisible(True)
+
+        self._updateYoloeRunState()
+    
+    def _onYoloeBrowse(self):
+        """Pick an arbitrary YOLO-E ``.pt`` file and select it."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select YOLO-E model", "", "PyTorch models (*.pt);;All files (*)"
+        )
+        if not path:
+            return
+        index = self.yoloe_model_combo.findData(path)
+        if index < 0:
+            self.yoloe_model_combo.addItem(os.path.basename(path), path)
+            index = self.yoloe_model_combo.count() - 1
+        self.yoloe_model_combo.setCurrentIndex(index)
+    
+    def _emitDownloadYoloeModel(self):
+        path = self._currentYoloeModelPath()
+        name = Path(path).name
+        if name not in YOLO_PRESET_URLS:
+            QMessageBox.information(
+                self, "YOLO-E",
+                "This checkpoint is not one of the built-in presets.\n"
+                "Download it manually and use Browse…",
+            )
+            return
+        self.downloadYoloeModel.emit({'model_path': path})
+    
+    def _emitDownloadYoloeEncoder(self):
+        self.downloadYoloeTextEncoder.emit(
+            {'variant': self._currentYoloeTextVariant()}
+        )
+    
+    def _useProjectLabels(self):
+        """Fill the prompt box from the project's label list."""
+        if not self.labels:
+            QMessageBox.information(
+                self, "YOLO-E", "This project has no labels yet."
+            )
+            return
+        self.yoloe_prompt.setText(", ".join(self.labels))
+    
+    def _yoloePrompts(self) -> List[str]:
+        return [
+            p.strip() for p in self.yoloe_prompt.text().split(',') if p.strip()
+        ]
+    
+    def _updateYoloeRunState(self, *args):
+        visual = self.yoloe_prompt_mode.currentData() == "visual"
+        if visual:
+            ready = (
+                getattr(self, "_yoloe_model_present", False)
+                and getattr(self, "_yoloe_reference_ready", False)
+            )
+        else:
+            ready = (
+                getattr(self, "_yoloe_model_present", False)
+                and getattr(self, "_yoloe_encoder_present", False)
+                and bool(self._yoloePrompts())
+            )
+        self.yoloe_btn.setEnabled(ready and not self._yoloe_running)
+    
+    def _emitRunYoloe(self):
+        """Collect YOLO-E options and ask the window to run them."""
+        visual = self.yoloe_prompt_mode.currentData() == "visual"
+        prompts = [] if visual else self._yoloePrompts()
+        if not visual and not prompts:
+            QMessageBox.warning(
+                self, "YOLO-E",
+                "Enter at least one prompt (comma-separated).",
+            )
+            return
+        if not self._yoloe_model_present:
+            QMessageBox.information(
+                self, "YOLO-E",
+                "Download the YOLO-E checkpoint first.",
+            )
+            return
+        if not visual and not self._yoloe_encoder_present:
+            QMessageBox.information(
+                self, "YOLO-E",
+                "Download the YOLO-E text encoder first.",
+            )
+            return
+
+        reference_image_ids: List[int] = []
+        if visual:
+            checked = self.yoloe_reference_list.checkedCandidates()
+            usable = [
+                candidate for candidate in checked
+                if objects_for_prompts(candidate)
+            ]
+            if not usable:
+                QMessageBox.information(
+                    self, "YOLO-E",
+                    "Tick a reference image with at least one object box or "
+                    "polygon, or annotate it first.",
+                )
+                return
+            reference_image_ids = [
+                int(candidate["image_id"]) for candidate in usable
+            ]
+            store_reference_ids(
+                self._yoloe_references_key, reference_image_ids
+            )
+
+        self.runYoloe.emit(self._payload({
+            'model_path': self._currentYoloeModelPath(),
+            'mode': 'visual' if visual else 'text',
+            'reference_image_id': (
+                reference_image_ids[0] if reference_image_ids else None
+            ),
+            'reference_image_ids': reference_image_ids,
+            'prompts': prompts,
+            'output': self.yoloe_output.currentData(),
+            'conf': self.yoloe_conf.value(),
+            'iou': self.yoloe_iou.value(),
+            'scope': self.yoloe_scope.currentData(),
+            'image_ids': self.selected_images,
+        }))
+    
+    def setYoloeRunning(self, running: bool):
+        """Disable the YOLO-E controls while a job is in flight."""
+        self._yoloe_running = running
+        for widget in (
+            self.yoloe_btn, self.yoloe_model_combo, self.yoloe_browse_btn,
+            self.yoloe_download_model_btn, self.yoloe_download_encoder_btn,
+            self.yoloe_prompt, self.yoloe_use_labels_btn, self.yoloe_output,
+            self.yoloe_conf, self.yoloe_iou, self.yoloe_scope,
+            self.yoloe_prompt_mode, self.yoloe_reference_list,
+            self.yoloe_annotate_btn,
+        ):
+            widget.setEnabled(not running)
+        self._updateYoloeRunState()
+    
+    # ------------------------------------------------------------------
+    # Reference selection shared by the YOLO-E and Keypoints tabs
+    # ------------------------------------------------------------------
+    def _refreshReferenceCombos(self):
+        """Fill the YOLO-E and keypoint reference lists.
+
+        The ticked set is restored from ``QSettings`` so a few-shot selection
+        survives closing the dialog, reopening it after annotating a reference,
+        or restarting the app.
+        """
+        candidates = self.reference_candidates or []
+        candidate_ids = {int(c["image_id"]) for c in candidates}
+
+        yoloe_checked = [
+            image_id
+            for image_id in load_reference_ids(self._yoloe_references_key)
+            if image_id in candidate_ids
+        ]
+        if self.reference_image_id is not None:
+            yoloe_checked = sorted(
+                set(yoloe_checked) | {int(self.reference_image_id)}
+            )
+        if not yoloe_checked:
+            yoloe_checked = self._defaultReferenceIds(
+                objects_for_prompts
+            )
+        self.yoloe_reference_list.setCandidates(candidates, yoloe_checked)
+        self.yoloe_reference_list.selectFirstChecked()
+
+        keypoint_checked = [
+            image_id
+            for image_id in load_reference_ids(self._keypoint_references_key)
+            if image_id in candidate_ids
+        ]
+        if self.reference_image_id is not None:
+            keypoint_checked = sorted(
+                set(keypoint_checked) | {int(self.reference_image_id)}
+            )
+        if not keypoint_checked:
+            keypoint_checked = self._defaultKeypointReferences()
+        self.keypoint_reference_list.setCandidates(
+            candidates, keypoint_checked
+        )
+        self.keypoint_reference_list.selectFirstChecked()
+
+        self._updateYoloeReferenceStatus()
+        self._updateKeypointReferenceStatus()
+        if self.initial_tab == "keypoints":
+            self.tabs.setCurrentWidget(self.keypoints_tab)
+
+    def _defaultReferenceIds(self, predicate) -> List[int]:
+        """First candidate satisfying ``predicate``, else the first candidate."""
+        candidates = self.reference_candidates or []
+        for candidate in candidates:
+            if predicate(candidate):
+                return [int(candidate["image_id"])]
+        if candidates:
+            return [int(candidates[0]["image_id"])]
+        return []
+
+    def _defaultKeypointReferences(self) -> List[int]:
+        """Which references start ticked on a fresh dialog.
+
+        One reference is enough to start; the user ticks more for few-shot.
+        Prefer an image that already has keypoints, then any annotated image,
+        then whatever exists so the Annotate button has a target.
+        """
+        if self.reference_image_id is not None:
+            return [int(self.reference_image_id)]
+        return self._defaultReferenceIds(objects_with_keypoints)
+
+    def _storeKeypointReferences(self):
+        store_reference_ids(
+            self._keypoint_references_key,
+            self.keypoint_reference_list.checkedIds(),
+        )
+
+    def _loadKeypointPairing(self) -> bool:
+        """Whether mirrored keypoint pairs are assigned by side (default on)."""
+        if not self._keypoint_pairs_key:
+            return True
+        raw = QSettings().value(self._keypoint_pairs_key, "1")
+        return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+    def _storeKeypointPairing(self, checked: bool):
+        if not self._keypoint_pairs_key:
+            return
+        QSettings().setValue(
+            self._keypoint_pairs_key, "1" if checked else "0"
+        )
+
+    def _keypointPairs(self) -> List[tuple]:
+        """Mirrored label pairs present in the ticked references."""
+        labels = []
+        for candidate in self._checkedKeypointReferences():
+            for obj in objects_with_keypoints(candidate):
+                for keypoint in obj.get("keypoints") or []:
+                    label = keypoint.get("label")
+                    if label:
+                        labels.append(label)
+        return detect_keypoint_pairs(labels)
+
+    def _updateKeypointPairControls(self, *args):
+        """Show the mirror-pair option only when it can do anything."""
+        row = getattr(self, "keypoint_pair_row", None)
+        if row is None:
+            return
+        pairs = self._keypointPairs()
+        uses_dinov2 = self.keypoint_method.currentData() in ("dinov2", "both")
+        row.setVisible(bool(pairs) and uses_dinov2)
+        if not pairs:
+            return
+        described = ", ".join(
+            f"{left} ↔ {right}" for left, right in pairs[:3]
+        )
+        if len(pairs) > 3:
+            described += f" and {len(pairs) - 3} more"
+        self.keypoint_pair_hint.setText(
+            f"Mirror pairs: {described}. Each side is matched as one class, "
+            "then labelled by the half of the object it lands on."
+        )
+
+    def _storeYoloeReferences(self):
+        store_reference_ids(
+            self._yoloe_references_key,
+            self.yoloe_reference_list.checkedIds(),
+        )
+
+    def _onKeypointReferencesChanged(self):
+        self._storeKeypointReferences()
+        self._updateKeypointReferenceStatus()
+
+    def _onYoloeReferencesChanged(self):
+        self._storeYoloeReferences()
+        self._updateYoloeReferenceStatus()
+
+    @staticmethod
+    def _bulkCheck(reference_list, predicate=None):
+        """Tick every row (or every row matching ``predicate``)."""
+        reference_list.checkAll(predicate=predicate)
+
+    def _checkedKeypointReferences(self) -> List[dict]:
+        """Reference dicts for every ticked keypoint reference."""
+        return self.keypoint_reference_list.checkedCandidates()
+
+    def _currentKeypointReference(self) -> Optional[dict]:
+        return self.keypoint_reference_list.currentCandidate()
+
+    def _currentYoloeReference(self) -> Optional[dict]:
+        return self.yoloe_reference_list.currentCandidate()
+
+    def _emitAnnotateYoloeReference(self):
+        """Annotate the highlighted YOLO-E reference."""
+        candidate = self._currentYoloeReference()
+        if candidate is None:
+            return
+        self.annotateReference.emit(int(candidate["image_id"]))
+        self.reject()
+
+    def _emitAnnotateKeypointReference(self):
+        """Annotate the highlighted keypoint reference."""
+        candidate = self._currentKeypointReference()
+        if candidate is None:
+            return
+        self.annotateReference.emit(int(candidate["image_id"]))
+        self.reject()
+
+    def _onYoloeModeChanged(self, *args):
+        visual = self.yoloe_prompt_mode.currentData() == "visual"
+        for widget in (
+            self.yoloe_prompt_row, self.yoloe_prompt_label,
+            self.yoloe_encoder_row, self.yoloe_encoder_label,
+        ):
+            widget.setVisible(not visual)
+        for widget in (
+            self.yoloe_reference_row, self.yoloe_reference_label,
+            self.yoloe_reference_status,
+        ):
+            widget.setVisible(visual)
+        self._updateYoloeRunState()
+
+    def _updateYoloeReferenceStatus(self, *args):
+        checked = self.yoloe_reference_list.checkedCandidates()
+        current = self._currentYoloeReference()
+        usable = [
+            candidate for candidate in checked
+            if objects_for_prompts(candidate)
+        ]
+        self._yoloe_reference_ready = bool(usable)
+
+        if not checked:
+            summary = "Tick at least one reference image."
+        elif len(checked) == 1:
+            summary = reference_summary(checked[0])
+        else:
+            summary = (
+                f"{len(checked)} references selected · {len(usable)} with "
+                "objects. Compatible label sets are averaged."
+            )
+        self.yoloe_reference_status.setText(summary)
+        self.yoloe_annotate_btn.setEnabled(current is not None)
+        self._updateYoloeRunState()
+
+    # ------------------------------------------------------------------
+    # Keypoints tab
+    # ------------------------------------------------------------------
+    def _refreshKeypointModels(self):
+        """Populate the keypoint localizer model list."""
+        current = self.keypoint_model_combo.currentData()
+        self.keypoint_model_combo.clear()
+        for path in list_yoloe_models():
+            self.keypoint_model_combo.addItem(os.path.basename(path), path)
+        if current:
+            index = self.keypoint_model_combo.findData(current)
+            if index >= 0:
+                self.keypoint_model_combo.setCurrentIndex(index)
+
+    def _onKeypointBrowse(self):
+        """Pick an arbitrary YOLO-E checkpoint for keypoint localisation."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select YOLO-E model", "", "PyTorch models (*.pt);;All files (*)"
+        )
+        if not path:
+            return
+        index = self.keypoint_model_combo.findData(path)
+        if index < 0:
+            self.keypoint_model_combo.addItem(os.path.basename(path), path)
+            index = self.keypoint_model_combo.count() - 1
+        self.keypoint_model_combo.setCurrentIndex(index)
+        self._updateKeypointRunState()
+
+    def _currentKeypointModelPath(self) -> str:
+        return self.keypoint_model_combo.currentData() or ""
+
+    def _onKeypointLocalizerChanged(self, *args):
+        localizer = self.keypoint_localizer.currentData()
+        text_mode = localizer == "text"
+        for widget in (
+            self.keypoint_prompt_row, self.keypoint_prompt_label,
+        ):
+            widget.setVisible(text_mode)
+        for widget in (
+            self.keypoint_model_row, self.keypoint_model_label,
+        ):
+            widget.setVisible(localizer != "existing")
+        self.keypoint_localizer_hint.setText(
+            {
+                "text": (
+                    "Detects objects from the text prompts, then transfers "
+                    "keypoints onto them."
+                ),
+                "visual": (
+                    "Detects objects using the ticked reference images as "
+                    "visual examples, then transfers keypoints onto them."
+                ),
+                "existing": (
+                    "Does not detect anything — it only adds keypoints to "
+                    "objects already annotated on each target image."
+                ),
+            }.get(localizer, "")
+        )
+        self._updateKeypointRunState()
+
+    def _updateKeypointReferenceStatus(self, *args):
+        checked = self._checkedKeypointReferences()
+        current = self._currentKeypointReference()
+
+        if not checked:
+            summary = "Tick at least one reference image."
+        elif len(checked) == 1:
+            summary = reference_summary(checked[0])
+        else:
+            ready = sum(
+                1 for candidate in checked if candidate.get("state") == "ready"
+            )
+            summary = (
+                f"{len(checked)} references selected · {ready} with keypoints. "
+                "Compatible label sets are averaged."
+            )
+            if current is not None and current not in checked:
+                summary += " Highlighted image is not ticked."
+        self.keypoint_reference_status.setText(summary)
+        self.keypoint_annotate_btn.setEnabled(current is not None)
+        self._updateKeypointRunState()
+
+    def _keypointPrompts(self) -> List[str]:
+        return [
+            p.strip()
+            for p in self.keypoint_prompt.text().split(",")
+            if p.strip()
+        ]
+
+    def _useProjectLabelsForKeypoints(self):
+        if not self.labels:
+            QMessageBox.information(
+                self, "Keypoints", "This project has no labels yet."
+            )
+            return
+        self.keypoint_prompt.setText(", ".join(self.labels))
+
+    def _updateKeypointRunState(self, *args):
+        self._updateKeypointPairControls()
+        localizer = self.keypoint_localizer.currentData()
+        method = self.keypoint_method.currentData()
+        references = self._checkedKeypointReferences()
+
+        has_prompts = any(
+            objects_for_prompts(candidate) for candidate in references
+        )
+        has_keypoints = any(
+            objects_with_keypoints(candidate) for candidate in references
+        )
+
+        ready = bool(references)
+        if localizer in ("text", "visual"):
+            path = self._currentKeypointModelPath()
+            ready = ready and bool(path) and bool(
+                yoloe_model_status(path)["present"]
+            )
+        if localizer == "text":
+            ready = ready and bool(self._keypointPrompts())
+        if localizer == "visual":
+            ready = ready and has_prompts
+        if method in ("dinov2", "both"):
+            ready = ready and has_keypoints
+
+        self.keypoint_btn.setEnabled(bool(ready) and not self._keypoints_running)
+
+    def _emitRunKeypoints(self):
+        """Validate and emit the keypoint pipeline options."""
+        localizer = self.keypoint_localizer.currentData()
+        method = self.keypoint_method.currentData()
+        references = self._checkedKeypointReferences()
+
+        if not references:
+            QMessageBox.information(
+                self, "Keypoints", "Tick at least one reference image."
+            )
+            return
+        if localizer in ("text", "visual"):
+            path = self._currentKeypointModelPath()
+            if not path or not yoloe_model_status(path)["present"]:
+                QMessageBox.information(
+                    self, "Keypoints",
+                    "Download a YOLO-E checkpoint first, or choose "
+                    "“Already-drawn objects (no detection)”.",
+                )
+                return
+        if localizer == "text" and not self._keypointPrompts():
+            QMessageBox.warning(
+                self, "Keypoints",
+                "Enter at least one prompt (comma-separated).",
+            )
+            return
+        if localizer == "visual" and not any(
+            objects_for_prompts(candidate) for candidate in references
+        ):
+            QMessageBox.information(
+                self, "Keypoints",
+                "Select a reference image with an object box/polygon, or "
+                "annotate it first.",
+            )
+            return
+        if method in ("dinov2", "both") and not any(
+            objects_with_keypoints(candidate) for candidate in references
+        ):
+            QMessageBox.information(
+                self, "Keypoints",
+                "DINOv2 matching needs at least one reference keypoint. "
+                "Annotate a reference image or choose the centroid method.",
+            )
+            return
+
+        self._storeKeypointReferences()
+        self.runKeypoints.emit(self._payload({
+            'localizer': localizer,
+            'method': method,
+            'model_path': self._currentKeypointModelPath(),
+            'prompts': self._keypointPrompts(),
+            'reference_image_id': int(references[0]['image_id']),
+            'reference_image_ids': [
+                int(candidate['image_id']) for candidate in references
+            ],
+            'similarity_threshold': self.keypoint_similarity.value(),
+            'consensus_votes': self.keypoint_consensus.value(),
+            'margin': self.keypoint_margin.value(),
+            'centroid_label': (
+                self.keypoint_centroid_label.text().strip() or "centroid"
+            ),
+            'scope': self.keypoint_scope.currentData(),
+            'pair_keypoints': bool(self.keypoint_pair_toggle.isChecked()),
+            'image_ids': self.selected_images,
+        }))
+
+    def setKeypointsRunning(self, running: bool):
+        """Disable the keypoint controls while a run is in flight."""
+        self._keypoints_running = running
+        for widget in (
+            self.keypoint_btn, self.keypoint_localizer,
+            self.keypoint_model_combo, self.keypoint_browse_btn,
+            self.keypoint_prompt, self.keypoint_use_labels_btn,
+            self.keypoint_reference_list, self.keypoint_annotate_btn,
+            self.keypoint_pair_toggle, self.keypoint_method,
+            self.keypoint_centroid_label,
+            self.keypoint_similarity, self.keypoint_consensus,
+            self.keypoint_margin, self.keypoint_scope,
+        ):
+            widget.setEnabled(not running)
+        self._updateKeypointRunState()
+
     def setGroundingDinoRunning(self, running: bool):
         """Disable the Grounding DINO controls while a run is in flight."""
         self.gdino_btn.setEnabled(not running)

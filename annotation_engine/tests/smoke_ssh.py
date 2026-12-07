@@ -4,6 +4,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -20,9 +21,29 @@ import annotation_engine.core.database as dbm
 dbm.DATABASE_PATH = config.DATABASE_PATH
 
 from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QEventLoop, QTimer
 
 app = QApplication([])
 failures = []
+
+
+def wait(ms: int):
+    """Run the event loop for a moment so queued job signals are delivered."""
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+def wait_until(predicate, timeout=20.0, step=50):
+    """Spin the event loop until ``predicate`` is true (or time runs out)."""
+    waited = 0
+    while not predicate():
+        if waited >= timeout * 1000:
+            return False
+        wait(step)
+        app.processEvents()
+        waited += step
+    return True
 
 
 def check(name, cond, extra=""):
@@ -110,9 +131,12 @@ class FakeSFTP:
             handle.write(data)
         self.downloads.append(remote)
 
-    def put(self, local, remote):
+    def put(self, local, remote, callback=None):
         with open(local, "rb") as handle:
-            self.files[remote] = handle.read()
+            data = handle.read()
+        if callback is not None:
+            callback(len(data), len(data))
+        self.files[remote] = data
         self.uploads.append(remote)
 
     def stat(self, path):
@@ -159,6 +183,34 @@ check("upload writes payload",
       ok and sftp.files.get("/data/labels/a.json") == b"JPEG-A")
 check("upload creates remote labels dir", "/data/labels" in sftp.created,
       sftp.created)
+
+# One folder listing powers the incremental skip decision.
+sftp.tree["/data/labels"] = [
+    FakeAttr("a.json", st_size=8), FakeAttr("nested", stat.S_IFDIR | 0o755),
+]
+check("list_files returns sizes and ignores directories",
+      client.list_files("/data/labels") == {"a.json": 8},
+      client.list_files("/data/labels"))
+check("list_files on a missing dir is empty",
+      client.list_files("/data/nope") == {})
+
+# Directory creation is cached per connection: many files in one folder must
+# not repeat the per-component stat for every upload.
+client._known_dirs.clear()
+sftp.created.clear()
+for name in ("one.json", "two.json", "three.json"):
+    client.upload(local_img, f"/data/batch/{name}")
+check("directory is created once for a folder",
+      sftp.created.count("/data/batch") == 1, sftp.created)
+
+# Large uploads (the database snapshot) report byte progress.
+byte_events = []
+check("upload forwards byte progress",
+      client.upload(local_img, "/data/progress.json",
+                    callback=lambda done, total:
+                    byte_events.append((done, total)))
+      and byte_events and byte_events[-1][0] == byte_events[-1][1],
+      byte_events)
 
 client._sftp = sftp
 check("list ignores non-images", all(p.endswith((".jpg", ".png")) for p, _ in listed))
@@ -220,8 +272,19 @@ class FakeRemoteClient:
         Path(local_path).write_bytes(b"CACHED")
         return True
 
-    def upload(self, local_path, remote_path):
-        sftp.files[remote_path] = Path(local_path).read_bytes()
+    def list_files(self, remote_dir):
+        prefix = remote_dir.rstrip("/") + "/"
+        return {
+            path[len(prefix):]: len(data)
+            for path, data in sftp.files.items()
+            if path.startswith(prefix) and "/" not in path[len(prefix):]
+        }
+
+    def upload(self, local_path, remote_path, callback=None):
+        data = Path(local_path).read_bytes()
+        if callback is not None:
+            callback(len(data), len(data))
+        sftp.files[remote_path] = data
         sftp.uploads.append(remote_path)
         return True
 
@@ -333,20 +396,102 @@ if composed is not None and not composed.isNull():
 
 # ------------------------------------------------------- sync to server
 window.current_project_id = pid
+window.annotations_dirty = False
+# The prefetcher would write image metadata into the database mid-test and
+# make the "unchanged" assertions flaky.
+window._stopPrefetcher()
 labels_dir = cache / "labels"
 labels_dir.mkdir(parents=True, exist_ok=True)
 (labels_dir / "a.json").write_text('{"shapes": []}')
+(cache / ".sync_manifest.json").unlink(missing_ok=True)
 dbm.save_annotation(img_id, {"version": "5.4.1", "flags": {}, "shapes": [],
                              "imagePath": "../images/sub/a.jpg",
                              "imageData": None, "imageHeight": 1, "imageWidth": 1})
 sftp.uploads.clear()
+sftp.files.pop("/data/images/annotation_engine.db", None)
+
+progress_events = []
+window.job_queue.jobProgress.connect(
+    lambda job_id, percent, message: progress_events.append((percent, message))
+)
+
+started_at = time.perf_counter()
 window.syncToServer()
+check("sync returns without waiting for the transfer",
+      time.perf_counter() - started_at < 0.5,
+      time.perf_counter() - started_at)
+check("sync runs as a background job", window._sync_job is not None)
+check("sync opens a progress dialog", window._sync_progress is not None)
+wait_until(lambda: window._sync_job is None)
+
 check("sync uploads label file",
       any(u.endswith("labels/a.json") for u in sftp.uploads), sftp.uploads)
 check("sync uploads db snapshot",
       any(u.endswith("annotation_engine.db") for u in sftp.uploads), sftp.uploads)
 check("db snapshot is a sqlite file",
       sftp.files.get("/data/images/annotation_engine.db", b"")[:6] == b"SQLite")
+check("sync reports progress", bool(progress_events), progress_events)
+check("sync progress ends at 100",
+      progress_events and progress_events[-1][0] == 100, progress_events[-1:])
+check("sync closes its progress dialog", window._sync_progress is None)
+check("sync writes a manifest",
+      (cache / ".sync_manifest.json").exists())
+
+# Second run with no edits: nothing moves.
+sftp.uploads.clear()
+progress_events.clear()
+window.syncToServer()
+wait_until(lambda: window._sync_job is None)
+check("unchanged project uploads nothing", sftp.uploads == [], sftp.uploads)
+check("unchanged sync says everything is up to date",
+      "up to date" in (window.status_bar.currentMessage() or "").lower(),
+      window.status_bar.currentMessage())
+
+# A new label file is uploaded, but the untouched database is not.
+(labels_dir / "a.json").write_text('{"shapes": [{"label": "wheel"}]}')
+sftp.uploads.clear()
+window.syncToServer()
+wait_until(lambda: window._sync_job is None)
+check("changed label file is re-uploaded",
+      any(u.endswith("labels/a.json") for u in sftp.uploads), sftp.uploads)
+check("unchanged database snapshot is skipped",
+      not any(u.endswith("annotation_engine.db") for u in sftp.uploads),
+      sftp.uploads)
+
+# The dialog only appears for a database that actually changed.
+sftp.uploads.clear()
+dbm.save_annotation(img_id, {"version": "5.4.1", "flags": {}, "shapes": [
+    {"label": "wheel", "shape_type": "rectangle",
+     "points": [[1, 1], [2, 2]]}],
+    "imagePath": "../images/sub/a.jpg",
+    "imageData": None, "imageHeight": 1, "imageWidth": 1})
+window.syncToServer()
+wait_until(lambda: window._sync_job is None)
+check("changed database is uploaded",
+      any(u.endswith("annotation_engine.db") for u in sftp.uploads), sftp.uploads)
+
+# Cancelling a long transfer stops the job without an error dialog.
+class SlowSyncClient(FakeRemoteClient):
+    def upload(self, local_path, remote_path, callback=None):
+        time.sleep(0.25)
+        return super().upload(local_path, remote_path, callback)
+
+
+window._newSshClient = lambda project_id: SlowSyncClient()
+(labels_dir / "slow.json").write_text('{"shapes": []}')
+sftp.uploads.clear()
+_messages.clear()
+window.syncToServer()
+wait(60)
+check("sync job is running before cancel", window._sync_job is not None)
+window.job_queue.cancel_job(window._sync_job)
+wait_until(lambda: window._sync_job is None, timeout=10)
+check("cancelled sync reports no error dialog",
+      not any(kind == "critical" for kind, _ in _messages), _messages)
+check("cancelled sync is reported",
+      "cancel" in (window.status_bar.currentMessage() or "").lower(),
+      window.status_bar.currentMessage())
+window._newSshClient = lambda project_id: FakeRemoteClient()
 
 # Local project reports it is not remote instead of uploading.
 window.current_project_id = local_pid

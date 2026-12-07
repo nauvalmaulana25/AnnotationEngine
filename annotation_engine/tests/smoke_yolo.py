@@ -243,10 +243,18 @@ except mm.ModelDownloadError:
 
 
 # ------------------------------------------------------- dialog tab
-from annotation_engine.ui.dialogs.auto_annotate import AutoAnnotateDialog
+from annotation_engine.ui.dialogs.auto_annotate import (
+    AutoAnnotateDialog, YOLO_SCOPE_CURRENT, YOLO_SCOPE_SELECTED,
+    YOLO_SCOPE_ALL,
+)
 
 dialog = AutoAnnotateDialog()
 check("YOLO run disabled before load", not dialog.yolo_btn.isEnabled())
+check("YOLO offers a disabled selected-images scope",
+      [dialog.yolo_scope.itemData(i) for i in range(dialog.yolo_scope.count())]
+      == [YOLO_SCOPE_CURRENT, YOLO_SCOPE_SELECTED, YOLO_SCOPE_ALL]
+      and not dialog.yolo_scope.model().item(1).isEnabled(),
+      [dialog.yolo_scope.itemData(i) for i in range(dialog.yolo_scope.count())])
 
 dialog.setYoloModelInfo("detect", {0: "person", 1: "car"})
 check("YOLO label checkboxes populate from model names",

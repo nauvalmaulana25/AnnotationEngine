@@ -129,6 +129,11 @@ class JobQueue(QObject):
         worker.progress.connect(lambda p, m: self.jobProgress.emit(job.id, p, m))
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
+        # The error path must also stop the thread: leaving it running keeps a
+        # QThread alive past application teardown ("Destroyed while thread is
+        # still running").
+        worker.error.connect(thread.quit)
+        worker.error.connect(worker.deleteLater)
         # The thread reference must outlive the run: dropping it here would
         # let Python collect a QThread that is still executing.
         thread.finished.connect(lambda: self._forget_thread(job.id))

@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QToolBar, QWidget, QHBoxLayout, QPushButton, QLabel,
     QComboBox, QSpinBox, QWidgetAction, QSizePolicy
 )
-from PySide6.QtCore import Signal, Slot, Qt, QSize
+from PySide6.QtCore import Signal, Slot, Qt, QSize, QSignalBlocker
 from PySide6.QtGui import QIcon, QAction
 
 from annotation_engine.config import TOOL_NAMES, SHORTCUTS, COLORS, ICONS_DIR
@@ -29,9 +29,12 @@ class AnnotationToolbar(QToolBar):
     exportRequested = Signal()
     syncRequested = Signal()
     autoAnnotateRequested = Signal()
+    autoSegmentToggled = Signal(bool)
+    convertToBBoxRequested = Signal()
     undoRequested = Signal()
     redoRequested = Signal()
     deleteRequested = Signal()
+    selectImagesToggled = Signal(bool)
     welcomeRequested = Signal()
     
     def __init__(self, parent=None):
@@ -70,10 +73,37 @@ class AnnotationToolbar(QToolBar):
             self.tool_actions[tool_id] = action
         
         self.tool_actions["select"].setChecked(True)
-        
+
+        # Auto-Segment: changes what the bbox tool produces, so it sits with
+        # the drawing tools rather than among the file actions.
+        self.auto_segment_action = QAction(
+            _icon("auto-segment.svg"), "Auto-Segment", self
+        )
+        self.auto_segment_action.setCheckable(True)
+        self.auto_segment_action.setToolTip(
+            "Turn each new bounding box into a segment automatically"
+        )
+        self.auto_segment_action.toggled.connect(self.autoSegmentToggled)
+        self.addAction(self.auto_segment_action)
+
+        # Convert to BBox: the inverse of Auto-Segment, applied to a selection.
+        self.convert_to_bbox_action = QAction(
+            _icon("convert-to-bbox.svg"), "Convert to BBox…", self
+        )
+        self.convert_to_bbox_action.setToolTip(
+            "Replace segments with their bounding boxes (choose a scope)"
+        )
+        self.convert_to_bbox_action.setEnabled(False)
+        self.convert_to_bbox_action.triggered.connect(
+            self.convertToBBoxRequested
+        )
+        self.addAction(self.convert_to_bbox_action)
+
         # Auto-annotate: it creates shapes like the tools above, so it belongs
         # in the tool group rather than between Export and Save.
-        auto_annotate_action = QAction(_icon("sparkles.svg"), "Auto Annotate", self)
+        auto_annotate_action = QAction(
+            _icon("sparkles.svg"), "Auto Annotate", self
+        )
         auto_annotate_action.setToolTip("Auto Annotate (Ctrl+Shift+A)")
         auto_annotate_action.triggered.connect(self.autoAnnotateRequested)
         self.addAction(auto_annotate_action)
@@ -125,6 +155,19 @@ class AnnotationToolbar(QToolBar):
         self.delete_action.setEnabled(False)
         self.delete_action.triggered.connect(self.deleteRequested)
         self.addAction(self.delete_action)
+
+        # Select Images: turns plain clicks on the image grid into
+        # add/remove-selection toggles instead of opening the image.
+        self.select_images_action = QAction(
+            _icon("select-images.svg"), "Select Images", self
+        )
+        self.select_images_action.setCheckable(True)
+        self.select_images_action.setToolTip(
+            "Select images for batch tools without opening them"
+        )
+        self.select_images_action.setEnabled(False)
+        self.select_images_action.toggled.connect(self.selectImagesToggled)
+        self.addAction(self.select_images_action)
         
         self.addSeparator()
         
@@ -176,10 +219,38 @@ class AnnotationToolbar(QToolBar):
         for action in self.actions():
             if action.data() in TOOL_NAMES:
                 action.setEnabled(loaded)
+        self.auto_segment_action.setEnabled(loaded)
+        self.convert_to_bbox_action.setEnabled(loaded)
+        self.select_images_action.setEnabled(loaded)
         if not loaded:
             self.undo_action.setEnabled(False)
             self.redo_action.setEnabled(False)
             self.delete_action.setEnabled(False)
+            self.select_images_action.setChecked(False)
+
+    def setSelectImages(self, enabled: bool):
+        """Reflect the selection mode without re-emitting the toggle."""
+        blocker = QSignalBlocker(self.select_images_action)
+        self.select_images_action.setChecked(bool(enabled))
+        del blocker
+
+    def isSelectImagesEnabled(self) -> bool:
+        return self.select_images_action.isChecked()
+
+    def setAutoSegment(self, enabled: bool):
+        """Reflect the stored Auto-Segment preference without re-emitting."""
+        blocker = QSignalBlocker(self.auto_segment_action)
+        self.auto_segment_action.setChecked(bool(enabled))
+        del blocker
+
+    def isAutoSegmentEnabled(self) -> bool:
+        return self.auto_segment_action.isChecked()
+
+    def setConvertToBBoxEnabled(self, enabled: bool):
+        """Enable the Convert to BBox action for the current selection."""
+        self.convert_to_bbox_action.setEnabled(
+            bool(enabled) and self.project_loaded
+        )
     
     def setSshMode(self, enabled: bool):
         """Show the Sync button only for SSH (remote) projects."""

@@ -13,6 +13,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     'GroundingDINOService': ('.grounding_dino', 'GroundingDINOService'),
     'GroundingDINOSync': ('.grounding_dino', 'GroundingDINOSync'),
     'MobileSAMService': ('.mobile_sam', 'MobileSAMService'),
+    'YOLOEService': ('.yoloe_service', 'YOLOEService'),
     'ModelDownloadError': ('.model_manager', 'ModelDownloadError'),
     'download_mobile_sam': ('.model_manager', 'download_mobile_sam'),
     'ensure_mobile_sam': ('.model_manager', 'ensure_mobile_sam'),

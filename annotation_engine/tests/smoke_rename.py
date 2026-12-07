@@ -243,6 +243,54 @@ check("kept label keeps its color",
       window.label_list.labelColor("lion") == "#111111",
       window.label_list.labelColor("lion"))
 
+# ------------------------------------------------ single-layer operations
+# A layer row edits one shape, unlike the category-wide label row.
+window.canvas.loadShapes([
+    {"label": "cow", "points": [[0, 0], [10, 10]], "shape_type": "rectangle"},
+    {"label": "cow", "points": [[20, 20], [30, 30]], "shape_type": "rectangle"},
+])
+window._label_counts = {}
+window.syncLabelsFromShapes()
+mw.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="bull", scope="image")
+window.onInstanceRename(0)
+check("layer rename touches one shape only",
+      [s.label for s in window.canvas.shapes] == ["bull", "cow"],
+      [s.label for s in window.canvas.shapes])
+check("layer rename leaves the category for its sibling",
+      "cow" in window.label_list.getLabels(),
+      window.label_list.getLabels())
+
+# Renaming the last sibling merges into the existing label.
+mw.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="bull", scope="image")
+window.onInstanceRename(1)
+check("layer rename merges into an existing label",
+      [s.label for s in window.canvas.shapes] == ["bull", "bull"],
+      [s.label for s in window.canvas.shapes])
+
+# Convert and reorder from the layer menu.
+window.canvas.loadShapes([
+    {"label": "seg", "points": [[10, 10], [60, 10], [60, 40]],
+     "shape_type": "polygon"},
+])
+window.onInstanceConvert(0, "rectangle")
+check("layer menu convert makes a box",
+      window.canvas.shapes[0].shape_type == "rectangle",
+      window.canvas.shapes[0].shape_type)
+
+window.canvas.loadShapes([
+    {"label": "bottom", "points": [[0, 0], [5, 5]], "shape_type": "rectangle"},
+    {"label": "middle", "points": [[6, 6], [9, 9]], "shape_type": "rectangle"},
+    {"label": "top", "points": [[10, 10], [15, 15]], "shape_type": "rectangle"},
+])
+window.onInstanceReorder(0, "front")
+check("layer menu moves a shape to the front",
+      [s.label for s in window.canvas.shapes] == ["middle", "top", "bottom"],
+      [s.label for s in window.canvas.shapes])
+window.onInstanceReorder(2, "back")
+check("layer menu moves a shape to the back",
+      [s.label for s in window.canvas.shapes] == ["bottom", "middle", "top"],
+      [s.label for s in window.canvas.shapes])
+
 window.annotations_dirty = False  # avoid the modal save prompt on close
 window.close()
 

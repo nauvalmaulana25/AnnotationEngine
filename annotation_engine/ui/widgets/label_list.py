@@ -156,6 +156,11 @@ class LabelListWidget(QWidget):
     labelsChanged = Signal()
     instanceClicked = Signal(int)        # canvas shape index
     instanceDeleteRequested = Signal(int)  # canvas shape index
+    instanceRenameRequested = Signal(int)
+    instanceDuplicateRequested = Signal(int)
+    instanceCopyRequested = Signal(int)
+    instanceConvertRequested = Signal(int, str)   # index, target shape type
+    instanceReorderRequested = Signal(int, str)   # index, "front" | "back"
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -358,6 +363,7 @@ class LabelListWidget(QWidget):
             text = f"Layer 1 (top) · {shape_type}" if pos == 1 else f"Layer {pos} · {shape_type}"
             child = QTreeWidgetItem([text])
             child.setData(0, Qt.UserRole, index)
+            child.setData(0, Qt.UserRole + 1, shape_type)
             child.setToolTip(0, text)
             item.addChild(child)
         item.setExpanded(was_expanded)
@@ -437,22 +443,83 @@ class LabelListWidget(QWidget):
         if item.parent() is not None:
             index = item.data(0, Qt.UserRole)
             if isinstance(index, int):
-                self._showInstanceMenu(index, global_pos)
+                shape_type = item.data(0, Qt.UserRole + 1)
+                self._showInstanceMenu(index, global_pos, shape_type)
             return
         label = item.data(0, Qt.UserRole)
         if label:
             self.showLabelMenu(label, global_pos)
 
-    def _showInstanceMenu(self, index: int, global_pos: QPoint):
-        """Context menu for a single shape instance (a layer of a label)."""
+    #: Shape types the layer menu can convert a shape to, with display names.
+    CONVERTIBLE_TO = (
+        ("rectangle", "Bounding Box"),
+        ("polygon", "Polygon"),
+    )
+
+    def _buildInstanceMenu(
+        self, index: int, shape_type: Optional[str] = None
+    ) -> QMenu:
+        """Build the context menu for one layer row.
+
+        Split from :meth:`_showInstanceMenu` so tests can inspect it without
+        blocking on a modal popup.
+        """
+        shape_type = (shape_type or "").lower()
         menu = QMenu(self)
-        select_action = menu.addAction("Select Shape")
-        delete_action = menu.addAction("Delete Shape")
+        menu.setToolTipsVisible(True)
+
+        actions = {}
+        actions["select"] = menu.addAction("Select Shape")
+        actions["rename"] = menu.addAction("Rename Shape Label…")
+        menu.addSeparator()
+        actions["duplicate"] = menu.addAction("Duplicate Shape")
+        actions["copy"] = menu.addAction("Copy Shape")
+
+        convert_menu = menu.addMenu("Convert To")
+        for target, text in self.CONVERTIBLE_TO:
+            action = convert_menu.addAction(text)
+            # Converting a shape to the type it already is would be a no-op.
+            action.setEnabled(bool(shape_type) and shape_type != target)
+            actions[f"convert:{target}"] = action
+
+        menu.addSeparator()
+        actions["front"] = menu.addAction("Move to Front")
+        actions["back"] = menu.addAction("Move to Back")
+        actions["delete"] = menu.addAction("Delete Shape")
+        for key, action in actions.items():
+            action.setData(key)
+        menu.setProperty("ae_actions", actions)
+        return menu
+
+    def _showInstanceMenu(
+        self, index: int, global_pos: QPoint, shape_type: Optional[str] = None
+    ):
+        """Context menu for a single shape instance (a layer of a label)."""
+        menu = self._buildInstanceMenu(index, shape_type)
         chosen = menu.exec(global_pos)
-        if chosen is select_action:
+        if chosen is not None:
+            self._handleInstanceAction(index, chosen.data())
+
+    def _handleInstanceAction(self, index: int, key: str):
+        """Route one layer-menu entry to its signal."""
+        if not key:
+            return
+        if key == "select":
             self.instanceClicked.emit(index)
-        elif chosen is delete_action:
+        elif key == "rename":
+            self.instanceRenameRequested.emit(index)
+        elif key == "duplicate":
+            self.instanceDuplicateRequested.emit(index)
+        elif key == "copy":
+            self.instanceCopyRequested.emit(index)
+        elif key == "delete":
             self.instanceDeleteRequested.emit(index)
+        elif key == "front":
+            self.instanceReorderRequested.emit(index, "front")
+        elif key == "back":
+            self.instanceReorderRequested.emit(index, "back")
+        elif key.startswith("convert:"):
+            self.instanceConvertRequested.emit(index, key.split(":", 1)[1])
 
     def showLabelMenu(self, label: str, global_pos: QPoint):
         """Show the label context menu at a global position."""

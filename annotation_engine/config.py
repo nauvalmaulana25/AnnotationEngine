@@ -2,6 +2,7 @@
 AnnotationEngine Desktop - Configuration and Constants
 """
 import os
+import shutil
 from pathlib import Path
 
 # Application metadata
@@ -21,7 +22,9 @@ def get_app_data_dir() -> Path:
     return base / APP_NAME
 
 APP_DATA_DIR = get_app_data_dir()
-MODELS_DIR = APP_DATA_DIR / 'models'
+# Checkpoints live next to the projects so they are easy to find and back up.
+LEGACY_MODELS_DIR = APP_DATA_DIR / 'models'
+MODELS_DIR = Path.home() / 'Documents' / 'AnnotationEngine' / 'models'
 PROJECTS_DIR = Path.home() / 'Documents' / 'AnnotationEngine' / 'Projects'
 LOGS_DIR = APP_DATA_DIR / 'logs'
 ICONS_DIR = Path(__file__).parent / 'resources' / 'icons'
@@ -31,6 +34,36 @@ SSH_CACHE_DIR = APP_DATA_DIR / 'ssh_cache'
 # Ensure directories exist
 for d in [APP_DATA_DIR, MODELS_DIR, PROJECTS_DIR, LOGS_DIR, SSH_CACHE_DIR]:
     d.mkdir(parents=True, exist_ok=True)
+
+
+def _migrate_models_dir(legacy: Path, target: Path) -> None:
+    """Move existing checkpoints from the old app-data folder to ``target``.
+
+    Runs once on import. A file already present at the destination wins, so a
+    user who downloaded a newer checkpoint is never overwritten. The legacy
+    directory is removed only when it ends up empty.
+    """
+    if legacy == target or not legacy.is_dir():
+        return
+    for source in legacy.iterdir():
+        if not source.is_file():
+            continue
+        destination = target / source.name
+        if destination.exists():
+            continue
+        try:
+            shutil.move(str(source), str(destination))
+        except OSError:
+            # A read-only or in-use file must not stop the application from
+            # starting; it can be moved manually later.
+            continue
+    try:
+        legacy.rmdir()
+    except OSError:
+        pass
+
+
+_migrate_models_dir(LEGACY_MODELS_DIR, MODELS_DIR)
 
 # Database
 DATABASE_PATH = APP_DATA_DIR / 'annotation_engine.db'

@@ -284,7 +284,8 @@ check("tiny speckle is dropped",
 
 # ---------------------------------------------------------------- dialog
 from annotation_engine.ui.dialogs.auto_annotate import (
-    BOX_SOURCE_ALL, BOX_SOURCE_EXISTING, AutoAnnotateDialog,
+    BOX_SOURCE_ALL, BOX_SOURCE_EXISTING, BOX_SOURCE_SELECTED,
+    AutoAnnotateDialog,
 )
 
 dialog = AutoAnnotateDialog(labels=["bucket", "arm"], annotated_count=7)
@@ -305,11 +306,22 @@ check("unticking a label narrows the selection",
       dialog.selectedLabels() == ["bucket"], dialog.selectedLabels())
 dialog.sam_label_boxes["arm"].setChecked(True)
 
-check("source offers both options",
+check("source offers current, selected and all",
       [dialog.sam_source.itemData(i) for i in range(dialog.sam_source.count())]
-      == [BOX_SOURCE_EXISTING, BOX_SOURCE_ALL])
+      == [BOX_SOURCE_EXISTING, BOX_SOURCE_SELECTED, BOX_SOURCE_ALL])
 check("all-images source shows the count",
-      "(7)" in dialog.sam_source.itemText(1), dialog.sam_source.itemText(1))
+      "(7)" in dialog.sam_source.itemText(2),
+      dialog.sam_source.itemText(2))
+check("selected source is disabled without a grid selection",
+      not dialog.sam_source.model().item(1).isEnabled())
+selected_dialog = AutoAnnotateDialog(
+    labels=["bucket"], annotated_count=7, selected_images=[1, 2]
+)
+check("selected source shows the selection count",
+      selected_dialog.sam_source.model().item(1).isEnabled()
+      and "(2)" in selected_dialog.sam_source.itemText(1),
+      selected_dialog.sam_source.itemText(1))
+selected_dialog.close()
 
 # The device selector is shared by every tab and persisted.
 check("dialog has a device selector", hasattr(dialog, "device_combo"))
@@ -366,7 +378,9 @@ else:
 # Emitted options carry source and labels.
 emitted = []
 dialog.runMobileSAM.connect(emitted.append)
-dialog.sam_source.setCurrentIndex(1)
+dialog.sam_source.setCurrentIndex(
+    dialog.sam_source.findData(BOX_SOURCE_ALL)
+)
 for label, box in dialog.sam_label_boxes.items():
     box.setChecked(label == "arm")
 dialog._emitMobileSAM()
@@ -491,6 +505,17 @@ class FakeService:
              [[float(b[0]), float(b[1])], [float(b[2]), float(b[1])],
               [float(b[2]), float(b[3])]])
             for index, (b, label) in enumerate(zip(boxes, labels))
+        ]
+
+    def segment_polygons(self, image_path, boxes, progress_callback=None,
+                         min_score=0.0):
+        """The Auto-Segment entry point: one polygon per box, in order."""
+        self.calls.append({"path": str(image_path), "boxes": list(boxes),
+                           "labels": ["<auto>"], "min_score": min_score})
+        return [
+            [[float(b[0]), float(b[1])], [float(b[2]), float(b[1])],
+             [float(b[2]), float(b[3])], [float(b[0]), float(b[3])]]
+            for b in boxes
         ]
 
 
@@ -650,6 +675,34 @@ check("grid overlay refreshed for other images",
       len(grid_model.annotations.get(image_ids[1]) or []) == len(other),
       (len(grid_model.annotations.get(image_ids[1]) or []), len(other)))
 
+# ------------------------------------- selected-images scope
+# Reset the target image to plain rectangle prompts: the all-images run above
+# left it with polygons, which are never reused as prompts.
+dbm.save_annotation(image_ids[1], {
+    "version": "5.4.1", "flags": {}, "imagePath": "../images/b.png",
+    "imageData": None, "imageHeight": 240, "imageWidth": 320,
+    "shapes": [
+        {"label": "bucket", "points": [[10, 10], [100, 100]],
+         "shape_type": "rectangle", "flags": {}, "group_id": None,
+         "description": "", "mask": None},
+        {"label": "arm", "points": [[120, 20], [200, 120]],
+         "shape_type": "rectangle", "flags": {}, "group_id": None,
+         "description": "", "mask": None},
+    ],
+})
+fake.calls.clear()
+window.runMobileSam({
+    "source": BOX_SOURCE_SELECTED, "labels": ["bucket", "arm"],
+    "iou_threshold": 0.0, "remove_boxes": False,
+    "image_ids": [image_ids[1]],
+})
+wait(600)
+app.processEvents()
+check("selected scope segments only the chosen image",
+      len(fake.calls) == 1
+      and Path(fake.calls[0]["path"]).name == "b.png",
+      [Path(c["path"]).name for c in fake.calls])
+
 # No matching boxes is reported, not crashed.
 fake.calls.clear()
 _message_boxes.clear()
@@ -740,6 +793,122 @@ check("same geometry is a duplicate",
 check("different label is not a duplicate",
       not window._hasEquivalentPolygon(
           existing, "wheel", [[0, 0], [10, 0], [10, 10], [0, 10]]))
+
+# ------------------------------------------------------------- auto-segment
+# Auto-Segment turns each freshly drawn box into a segment, in the background,
+# replacing the box in one undoable step.
+window._mobile_sam = fake
+dbm.save_annotation(image_ids[0], {
+    "version": "5.4.1", "flags": {}, "imagePath": "../images/a.png",
+    "imageData": None, "imageHeight": 240, "imageWidth": 320,
+    "shapes": [],
+})
+window.current_image_id = None
+window.loadImage(image_ids[0])
+app.processEvents()
+window.toolbar.setAutoSegment(True)
+
+fake.calls.clear()
+box_shape = {"label": "bucket", "points": [[40, 50], [160, 180]],
+             "shape_type": "rectangle", "group_id": 3,
+             "flags": {"occluded": True}, "description": "drawn by hand"}
+# The canvas already holds the box when shapeCreated fires; mirror that here.
+window.canvas.appendShapes([box_shape])
+window.onShapeCreated(box_shape)
+wait(600)
+app.processEvents()
+
+check("auto-segment segments the new box", len(fake.calls) == 1, fake.calls)
+if fake.calls:
+    check("auto-segment prompts with the box bounds",
+          fake.calls[0]["boxes"] == [[40.0, 50.0, 160.0, 180.0]],
+          fake.calls[0]["boxes"])
+
+auto_shapes = window.canvas.getShapesData()
+check("auto-segment replaced the box", len(auto_shapes) == 1, auto_shapes)
+check("auto-segment produced a polygon",
+      auto_shapes and auto_shapes[0]["shape_type"] == "polygon",
+      [s["shape_type"] for s in auto_shapes])
+check("auto-segment keeps the label", auto_shapes[0]["label"] == "bucket",
+      auto_shapes[0]["label"])
+check("auto-segment keeps the group id", auto_shapes[0]["group_id"] == 3,
+      auto_shapes[0]["group_id"])
+check("auto-segment keeps the flags",
+      auto_shapes[0]["flags"] == {"occluded": True}, auto_shapes[0]["flags"])
+check("auto-segment keeps the description",
+      auto_shapes[0]["description"] == "drawn by hand",
+      auto_shapes[0]["description"])
+check("auto-segment is undoable", window.canvas.canUndo())
+window.canvas.undo()
+app.processEvents()
+check("undo restores the box",
+      [s["shape_type"] for s in window.canvas.getShapesData()] == ["rectangle"],
+      [s["shape_type"] for s in window.canvas.getShapesData()])
+window.canvas.redo()
+app.processEvents()
+
+# A polygon drawn while the toggle is on must not be segmented again.
+fake.calls.clear()
+window.onShapeCreated({
+    "label": "arm", "points": [[10, 10], [50, 10], [50, 50]],
+    "shape_type": "polygon",
+})
+wait(300)
+app.processEvents()
+check("auto-segment ignores polygons", not fake.calls, fake.calls)
+
+# A stale result (the box changed while the model ran) is discarded.
+fake.calls.clear()
+window.canvas.loadShapes([])
+window._applyAutoSegmentResult({
+    "snapshot": {"image_id": image_ids[0], "label": "ghost",
+                 "points": [[1, 1], [2, 2]]},
+    "polygon": [[1, 1], [2, 1], [2, 2]],
+    "device": "Fake GPU",
+})
+app.processEvents()
+check("a stale auto-segment result is discarded",
+      window.canvas.getShapesData() == [], window.canvas.getShapesData())
+check("stale result is reported",
+      "discarded" in (window.status_bar.currentMessage() or ""),
+      window.status_bar.currentMessage())
+
+# A missing mask keeps the box rather than deleting it.
+window.canvas.loadShapes([{
+    "label": "bucket", "points": [[0, 0], [10, 10]],
+    "shape_type": "rectangle",
+}])
+window._applyAutoSegmentResult({
+    "snapshot": {"image_id": image_ids[0], "label": "bucket",
+                 "points": [[0, 0], [10, 10]]},
+    "polygon": None,
+})
+app.processEvents()
+check("an empty mask keeps the box",
+      [s["shape_type"] for s in window.canvas.getShapesData()] == ["rectangle"],
+      [s["shape_type"] for s in window.canvas.getShapesData()])
+
+# The result also lands on an image the user has since navigated away from.
+dbm.save_annotation(image_ids[1], {
+    "version": "5.4.1", "flags": {}, "imagePath": "../images/b.png",
+    "imageData": None, "imageHeight": 240, "imageWidth": 320,
+    "shapes": [
+        {"label": "bucket", "points": [[5, 5], [80, 80]],
+         "shape_type": "rectangle", "flags": {}, "group_id": None,
+         "description": "", "mask": None},
+    ],
+})
+window._applyAutoSegmentResult({
+    "snapshot": {"image_id": image_ids[1], "label": "bucket",
+                 "points": [[5, 5], [80, 80]]},
+    "polygon": [[5, 5], [80, 5], [80, 80], [5, 80]],
+})
+app.processEvents()
+saved = dbm.get_annotation(image_ids[1])["data"]["shapes"]
+check("auto-segment writes to a background image",
+      [s["shape_type"] for s in saved] == ["polygon"],
+      [s["shape_type"] for s in saved])
+window.toolbar.setAutoSegment(False)
 
 # ------------------------------------------------------ device plumbing
 check("dialog device choice reaches the service", fake.device_preference == "auto",

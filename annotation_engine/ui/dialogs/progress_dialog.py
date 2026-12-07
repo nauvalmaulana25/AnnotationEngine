@@ -42,8 +42,21 @@ class ProgressDialog(QDialog):
         self.cancelled.emit()
         self.reject()
     
+    def setBusy(self, message: str = ""):
+        """Switch to an indeterminate bar while the total is unknown.
+
+        Connecting and preparing the database snapshot have no meaningful
+        percentage, and an empty bar looks like a stalled application.
+        """
+        self.progress_bar.setRange(0, 0)
+        if message:
+            self.detail_label.setText(message)
+    
     @Slot(int, str)
     def setProgress(self, value: int, message: str = ""):
+        if self.progress_bar.maximum() == 0:
+            # Leaving a busy range would freeze the bar at 0 forever.
+            self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(value)
         if message:
             self.detail_label.setText(message)

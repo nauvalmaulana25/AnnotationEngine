@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import (
     Qt, Signal, Slot, QSize, QRect, QModelIndex, QSortFilterProxyModel,
-    QAbstractListModel, QMimeData, QPoint
+    QAbstractListModel, QMimeData, QPoint, QItemSelectionModel
 )
 from PySide6.QtGui import (
     QPixmap, QImage, QPainter, QColor, QFont, QIcon, QCursor,
@@ -24,6 +24,21 @@ from PySide6.QtWidgets import QStyle
 from annotation_engine.config import SUPPORTED_IMAGE_FORMATS, COLORS, ICONS_DIR
 from annotation_engine.core.database import get_project
 from annotation_engine.ui.colors import resolve_label_color
+
+
+# Shape-type filter choices, mirroring the Convert-To names in ui/canvas.py.
+# The value is the LabelMe ``shape_type`` stored in each annotation.
+SHAPE_TYPE_FILTERS = (
+    ("Any shape type", None),
+    ("Bounding box", "rectangle"),
+    ("Polygon", "polygon"),
+    ("Oriented box", "oriented_rectangle"),
+    ("Circle", "circle"),
+    ("Line", "line"),
+    ("Line strip", "linestrip"),
+    ("Point", "point"),
+    ("Mask", "mask"),
+)
 
 
 class ImageGridModel(QAbstractListModel):
@@ -375,6 +390,43 @@ class ImageGridModel(QAbstractListModel):
                 counts[label] = counts.get(label, 0) + 1
         return counts
 
+    @staticmethod
+    def shapeType(shape: dict) -> str:
+        """Normalize a shape's type; LabelMe's default is ``polygon``."""
+        return (shape.get('shape_type') or 'polygon').lower()
+
+    def shapeTypeCounts(self, image_id: int) -> Dict[str, int]:
+        """Return ``{shape_type: count}`` for one image's saved shapes."""
+        counts: Dict[str, int] = {}
+        for shape in self.annotations.get(image_id) or []:
+            shape_type = self.shapeType(shape or {})
+            counts[shape_type] = counts.get(shape_type, 0) + 1
+        return counts
+
+    def countShapes(
+        self,
+        image_id: int,
+        label: Optional[str] = None,
+        shape_type: Optional[str] = None,
+    ) -> int:
+        """Count shapes matching ``label`` and/or ``shape_type``.
+
+        ``None`` means "any" for that dimension, so the shape-type filter can
+        stand alone or narrow a specific label ("eyes that are keypoints").
+        """
+        count = 0
+        for shape in self.annotations.get(image_id) or []:
+            shape = shape or {}
+            if label is not None and (shape.get('label') or '') != label:
+                continue
+            if (
+                shape_type is not None
+                and self.shapeType(shape) != shape_type
+            ):
+                continue
+            count += 1
+        return count
+
     def annotationState(self, image_id: int) -> str:
         """Classify an image: 'none', 'has', or 'duplicate'."""
         counts = self.labelCounts(image_id)
@@ -553,6 +605,7 @@ class ImageFilterProxyModel(QSortFilterProxyModel):
         self._split = "All"
         self._annotation = "all"  # "all" | "has" | "none" | "duplicate"
         self._label = None        # a specific label name, or None for "Any"
+        self._shape_type = None   # a LabelMe shape_type, or None for "Any"
 
     def setSearch(self, text: str):
         self._search = (text or "").strip().lower()
@@ -568,6 +621,10 @@ class ImageFilterProxyModel(QSortFilterProxyModel):
 
     def setLabelFilter(self, label: Optional[str]):
         self._label = label or None
+        self.invalidateFilter()
+
+    def setShapeTypeFilter(self, shape_type: Optional[str]):
+        self._shape_type = shape_type or None
         self.invalidateFilter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
@@ -598,13 +655,83 @@ class ImageFilterProxyModel(QSortFilterProxyModel):
             if self._annotation == "duplicate" and state != "duplicate":
                 return False
 
-        if self._label is not None:
-            counts = model.labelCounts(image['id'])
+        if self._label is not None or self._shape_type is not None:
+            # A label and a shape type narrow each other; either can stand
+            # alone. "Duplicate" keeps its per-label meaning, now per label+type.
             needed = 2 if self._annotation == "duplicate" else 1
-            if counts.get(self._label, 0) < needed:
+            count = model.countShapes(
+                image['id'], self._label, self._shape_type
+            )
+            if count < needed:
                 return False
 
         return True
+
+
+class ImageSelectionView(QListView):
+    """Image list view with an optional click-to-toggle selection mode.
+
+    In selection mode a plain left click adds/removes the item instead of
+    replacing the whole selection, so a batch can be built without holding
+    Ctrl.  Double click still opens the image and leaves the set untouched.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._select_mode = False
+        # Tracks the plain-click toggle so a following double-click can undo
+        # it before opening the image.
+        self._last_press_index = None
+        self._last_press_plain = False
+
+    def setSelectMode(self, enabled: bool):
+        self._select_mode = bool(enabled)
+
+    def isSelectMode(self) -> bool:
+        return self._select_mode
+
+    def mousePressEvent(self, event):
+        if self._select_mode and event.button() == Qt.MouseButton.LeftButton:
+            index = self.indexAt(event.position().toPoint())
+            self._last_press_index = None
+            self._last_press_plain = False
+            if not index.isValid():
+                self.selectionModel().clearSelection()
+                return
+            modifiers = event.modifiers()
+            if modifiers & (
+                Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.ShiftModifier
+            ):
+                super().mousePressEvent(event)
+                return
+            self.selectionModel().select(
+                index,
+                QItemSelectionModel.SelectionFlag.Toggle
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
+            self._last_press_index = index
+            self._last_press_plain = True
+            return
+        self._last_press_index = None
+        self._last_press_plain = False
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self._select_mode and event.button() == Qt.MouseButton.LeftButton:
+            index = self.indexAt(event.position().toPoint())
+            if index.isValid():
+                # Undo the plain-click toggle that the preceding press applied,
+                # then open the image without disturbing the rest of the set.
+                if self._last_press_plain and index == self._last_press_index:
+                    self.selectionModel().select(
+                        index,
+                        QItemSelectionModel.SelectionFlag.Toggle
+                        | QItemSelectionModel.SelectionFlag.Rows,
+                    )
+                self.doubleClicked.emit(index)
+                return
+        super().mouseDoubleClickEvent(event)
 
 
 class ImageGridWidget(QWidget):
@@ -620,6 +747,7 @@ class ImageGridWidget(QWidget):
         self.project_id: Optional[int] = None
         self.view_mode = "grid"  # "grid" or "list"
         self._current_image_id: Optional[int] = None
+        self._select_mode = False
         
         self.setupUI()
     
@@ -700,8 +828,19 @@ class ImageGridWidget(QWidget):
         
         layout.addLayout(annot_layout)
         
+        # Shape-type filter: works alone or narrows the chosen label, e.g.
+        # "eyes that are keypoints" rather than "images with eyes".
+        self.shape_filter = QComboBox()
+        for text, value in SHAPE_TYPE_FILTERS:
+            self.shape_filter.addItem(text, value)
+        self.shape_filter.setToolTip(
+            "Show images containing this shape type; combines with the label"
+        )
+        self.shape_filter.currentIndexChanged.connect(self._onFilterComboChanged)
+        layout.addWidget(self.shape_filter)
+        
         # Image list view
-        self.list_view = QListView()
+        self.list_view = ImageSelectionView()
         self.list_view.setViewMode(QListView.IconMode)
         self.list_view.setMovement(QListView.Static)
         self.list_view.setResizeMode(QListView.Adjust)
@@ -731,9 +870,20 @@ class ImageGridWidget(QWidget):
     
     def setImages(self, images: List[Dict]):
         """Set images to display."""
+        previous_project = self.project_id
         self.model.setImages(images)
         self.project_id = images[0]['project_id'] if images else None
         self._current_image_id = None
+        # A filter carried over from another project would silently hide its
+        # images (e.g. "Point" on a project annotated with boxes only).
+        if previous_project is not None and previous_project != self.project_id:
+            self._resetShapeFilter()
+
+    def _resetShapeFilter(self):
+        """Return the shape-type filter to "Any shape type"."""
+        self.shape_filter.blockSignals(True)
+        self.shape_filter.setCurrentIndex(0)
+        self.shape_filter.blockSignals(False)
 
     def setImageFetcher(self, fetcher):
         """Set an on-demand image fetch callback for remote projects."""
@@ -769,7 +919,7 @@ class ImageGridWidget(QWidget):
             label_visibility=label_visibility,
         )
         if label_colors is not None:
-            self._refreshLabelFilter()
+            self._refreshFilterCombos()
         self.proxy_model.invalidateFilter()
         # Re-select the current image: annotation changes (save/import/auto) also
         # reset the view's current index via the re-filter above.
@@ -777,8 +927,8 @@ class ImageGridWidget(QWidget):
             self.revealImage(self._current_image_id)
         self.list_view.viewport().update()
 
-    def _refreshLabelFilter(self):
-        """Populate the per-label filter from the project's labels."""
+    def _refreshFilterCombos(self):
+        """Populate the per-label filter and gate both dependent combos."""
         current = self.label_filter.currentData()
         self.label_filter.blockSignals(True)
         self.label_filter.clear()
@@ -790,12 +940,20 @@ class ImageGridWidget(QWidget):
             if index >= 0:
                 self.label_filter.setCurrentIndex(index)
         self.label_filter.blockSignals(False)
+
         category = self.annotation_filter.currentData()
         self.label_filter.setEnabled(category in ("has", "duplicate"))
+        # "No labels" can never contain a shape, so a stale type filter would
+        # silently hide every row. Reset it instead of leaving it dead.
+        self.shape_filter.setEnabled(category != "none")
+        if category == "none" and self.shape_filter.currentIndex() != 0:
+            self.shape_filter.blockSignals(True)
+            self.shape_filter.setCurrentIndex(0)
+            self.shape_filter.blockSignals(False)
 
     def _onAnnotationFilterChanged(self, *args):
-        """Enable the label filter only for 'has'/'duplicate', then re-filter."""
-        self._refreshLabelFilter()
+        """Gate the dependent combos for the new category, then re-filter."""
+        self._refreshFilterCombos()
         self.filterImages()
         self.list_view.setFocus()
 
@@ -816,6 +974,7 @@ class ImageGridWidget(QWidget):
         """Clear all images."""
         self.model.setImages([])
         self.project_id = None
+        self._resetShapeFilter()
     
     def setViewMode(self, mode: str):
         """Set view mode (grid or list)."""
@@ -843,7 +1002,16 @@ class ImageGridWidget(QWidget):
         self.proxy_model.setSearch(self.search_input.text())
         self.proxy_model.setSplit(self.split_filter.currentText())
         self.proxy_model.setAnnotationFilter(self.annotation_filter.currentData())
-        self.proxy_model.setLabelFilter(self.label_filter.currentData())
+        # A disabled combo must not keep filtering in the background: its old
+        # choice is remembered for when the category makes it usable again.
+        self.proxy_model.setLabelFilter(
+            self.label_filter.currentData()
+            if self.label_filter.isEnabled() else None
+        )
+        self.proxy_model.setShapeTypeFilter(
+            self.shape_filter.currentData()
+            if self.shape_filter.isEnabled() else None
+        )
         # Keep the current image selected: a filter change resets the view's
         # current index, which would otherwise leave no image highlighted.
         if self._current_image_id is not None:
@@ -851,6 +1019,10 @@ class ImageGridWidget(QWidget):
     
     def onItemClicked(self, index: QModelIndex):
         """Handle single click."""
+        # Selection mode clicks are consumed by the view, but guard here too so
+        # a stray programmatic click can never load an image while picking.
+        if self._select_mode:
+            return
         proxy_index = self.proxy_model.mapToSource(index)
         image = self.model.getImage(proxy_index.row())
         if image:
@@ -874,6 +1046,14 @@ class ImageGridWidget(QWidget):
                 image_ids.append(image['id'])
         self.selectionChanged.emit(image_ids)
     
+    def setSelectMode(self, enabled: bool):
+        """Toggle click-to-toggle image selection (does not open images)."""
+        self._select_mode = bool(enabled)
+        self.list_view.setSelectMode(self._select_mode)
+
+    def isSelectMode(self) -> bool:
+        return self._select_mode
+
     def getSelectedImageIds(self) -> List[int]:
         """Get currently selected image IDs."""
         selected = self.list_view.selectionModel().selectedRows()
@@ -892,8 +1072,9 @@ class ImageGridWidget(QWidget):
             if image['id'] in indices:
                 proxy_idx = self.proxy_model.mapFromSource(self.model.index(i))
                 self.list_view.selectionModel().select(
-                    proxy_idx, 
-                    self.list_view.selectionModel().Select | self.list_view.selectionModel().Rows
+                    proxy_idx,
+                    QItemSelectionModel.SelectionFlag.Select
+                    | QItemSelectionModel.SelectionFlag.Rows,
                 )
 
     def visibleImageIds(self) -> List[int]:
@@ -915,7 +1096,10 @@ class ImageGridWidget(QWidget):
             source_idx = self.proxy_model.mapToSource(proxy_idx)
             image = self.model.getImage(source_idx.row())
             if image and image['id'] == image_id:
-                self.list_view.setCurrentIndex(proxy_idx)
+                # Selection mode must not set the current index: that would
+                # replace the multi-selection every time autosave refreshes.
+                if not self._select_mode:
+                    self.list_view.setCurrentIndex(proxy_idx)
                 self.list_view.scrollTo(
                     proxy_idx, self.list_view.ScrollHint.EnsureVisible
                 )

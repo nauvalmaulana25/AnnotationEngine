@@ -84,6 +84,10 @@ def download_mobile_sam(
                         min(percent, 99),
                         f"Downloading MobileSAM {written // 1024} KB",
                     )
+    except InterruptedError:
+        # Cancellation must not be reported as a failed download.
+        partial.unlink(missing_ok=True)
+        raise
     except Exception as exc:
         partial.unlink(missing_ok=True)
         raise ModelDownloadError(
@@ -149,20 +153,142 @@ YOLO_PRESET_URLS = {
         "https://github.com/ultralytics/assets/releases/download/v8.3.0/"
         "yolo11s.pt"
     ),
+    # YOLO-E open-vocabulary segmentation. The n/s scales cover the speed /
+    # accuracy trade-off; larger scales can still be dropped into MODELS_DIR.
+    "yoloe-26n-seg.pt": (
+        "https://github.com/ultralytics/assets/releases/download/v8.4.0/"
+        "yoloe-26n-seg.pt"
+    ),
+    "yoloe-26s-seg.pt": (
+        "https://github.com/ultralytics/assets/releases/download/v8.4.0/"
+        "yoloe-26s-seg.pt"
+    ),
 }
 
+# Published sizes, used to reject truncated downloads (bytes).
+YOLO_PRESET_SIZES = {
+    "yoloe-26n-seg.pt": 11_710_443,
+    "yoloe-26s-seg.pt": 31_072_171,
+}
 
-def list_yolo_models() -> List[str]:
-    """Return the full paths of ``*.pt`` checkpoints present in MODELS_DIR."""
+# Text encoders YOLO-E loads on the first ``set_classes()`` call. The variant
+# string comes from the checkpoint's ``text_model`` attribute. Both files are
+# published as Ultralytics assets and are cached in MODELS_DIR alongside the
+# checkpoints instead of the process working directory.
+YOLOE_TEXT_ENCODERS = {
+    "mobileclip2:b": ("mobileclip2_b.ts", 253_794_476),
+    "mobileclip:blt": ("mobileclip_blt.ts", 599_764_649),
+}
+DEFAULT_YOLOE_TEXT_VARIANT = "mobileclip2:b"
+_YOLOE_ASSET_RELEASE = "v8.4.0"
+
+
+def list_yolo_models(*, prefix: Optional[str] = None) -> List[str]:
+    """Return the full paths of ``*.pt`` checkpoints present in MODELS_DIR.
+
+    YOLO-E checkpoints are excluded by default: they need the ``YOLOE`` loader
+    and would fail in the plain YOLO tab. Pass ``prefix="yoloe"`` to list them.
+    """
     models_dir = Path(MODELS_DIR)
     if not models_dir.is_dir():
         return []
-    return sorted(str(p) for p in models_dir.glob("*.pt"))
+    names = [p for p in models_dir.glob("*.pt") if p.is_file()]
+    if prefix is None:
+        names = [p for p in names if not p.name.lower().startswith("yoloe")]
+    else:
+        names = [p for p in names if p.name.lower().startswith(prefix.lower())]
+    return sorted(str(p) for p in names)
+
+
+def list_yoloe_models() -> List[str]:
+    """Return the YOLO-E checkpoints present in MODELS_DIR."""
+    return list_yolo_models(prefix="yoloe")
 
 
 def yolo_model_path(name: str) -> Path:
     """Return the on-disk location of a YOLO checkpoint by filename."""
     return Path(MODELS_DIR) / Path(name).name
+
+
+def yoloe_model_status(name: str) -> dict:
+    """Describe a YOLO-E checkpoint without touching the network.
+
+    ``name`` may be a filename (resolved under MODELS_DIR) or an absolute path
+    chosen with the dialog's Browse button.
+    """
+    target = Path(name)
+    if not target.is_absolute():
+        target = yolo_model_path(str(target))
+    expected = YOLO_PRESET_SIZES.get(target.name)
+    present = target.is_file()
+    if present and expected is not None:
+        present = target.stat().st_size == expected
+    return {
+        "path": target,
+        "present": present,
+        "size": target.stat().st_size if target.is_file() else 0,
+        "expected_size": expected,
+    }
+
+
+def yoloe_text_variant(model_name: str) -> str:
+    """Infer which text encoder a checkpoint needs from its filename.
+
+    YOLO-E 26 checkpoints use the smaller MobileCLIP2 encoder; the earlier
+    YOLO-11/v8 releases use MobileCLIP-BLT. A browsed custom checkpoint falls
+    back to the 26-era encoder, which is also the only one offered as a preset.
+    """
+    stem = Path(str(model_name)).name.lower()
+    if "yoloe-26" in stem or "yoloe_26" in stem:
+        return "mobileclip2:b"
+    if stem.startswith(("yoloe-11", "yoloe_11", "yoloe-v8", "yoloe_v8")):
+        return "mobileclip:blt"
+    return DEFAULT_YOLOE_TEXT_VARIANT
+
+
+def yoloe_text_encoder_path(variant: str = DEFAULT_YOLOE_TEXT_VARIANT) -> Path:
+    """Return the on-disk location of a YOLO-E text encoder."""
+    filename, _size = YOLOE_TEXT_ENCODERS.get(
+        variant, YOLOE_TEXT_ENCODERS[DEFAULT_YOLOE_TEXT_VARIANT]
+    )
+    return Path(MODELS_DIR) / filename
+
+
+def yoloe_text_encoder_status(
+    variant: str = DEFAULT_YOLOE_TEXT_VARIANT,
+) -> dict:
+    """Describe the local state of a YOLO-E text encoder."""
+    filename, expected = YOLOE_TEXT_ENCODERS.get(
+        variant, YOLOE_TEXT_ENCODERS[DEFAULT_YOLOE_TEXT_VARIANT]
+    )
+    target = Path(MODELS_DIR) / filename
+    present = _is_complete(target, expected)
+    return {
+        "path": target,
+        "present": present,
+        "size": target.stat().st_size if target.is_file() else 0,
+        "expected_size": expected,
+        "variant": variant,
+    }
+
+
+def configure_ultralytics_weights_dir() -> None:
+    """Point Ultralytics' asset cache at MODELS_DIR.
+
+    Without this, the YOLO-E text encoder and any auto-downloaded checkpoint
+    would land in the process working directory (the repository root, when the
+    app is launched from source).
+    """
+    try:
+        from ultralytics.utils import SETTINGS
+
+        # ``weights_dir`` is validated as a string by SettingsManager; a Path
+        # raises TypeError and would be swallowed here.
+        SETTINGS["weights_dir"] = str(MODELS_DIR)
+    except Exception:
+        # Ultralytics missing or its settings API changed; the explicit
+        # download helpers below still place files in MODELS_DIR.
+        pass
 
 
 def download_yolo_model(
@@ -204,6 +330,10 @@ def download_yolo_model(
                             min(percent, 99),
                             f"Downloading {name} {written // 1024} KB",
                         )
+    except InterruptedError:
+        # Cancellation must not be reported as a failed download.
+        partial.unlink(missing_ok=True)
+        raise
     except Exception as exc:
         partial.unlink(missing_ok=True)
         raise ModelDownloadError(
@@ -215,7 +345,83 @@ def download_yolo_model(
         raise ModelDownloadError(
             f"YOLO download was incomplete ({written} of {total} bytes)."
         )
+    expected = YOLO_PRESET_SIZES.get(Path(name).name)
+    if expected is not None and partial.stat().st_size != expected:
+        size = partial.stat().st_size
+        partial.unlink(missing_ok=True)
+        raise ModelDownloadError(
+            f"YOLO download was incomplete ({size} of {expected} bytes)."
+        )
 
     os.replace(partial, target)
     _report(progress_callback, 100, f"YOLO model ready: {target}")
     return target
+
+
+def download_yoloe_text_encoder(
+    variant: str = DEFAULT_YOLOE_TEXT_VARIANT,
+    *, progress_callback: ProgressCallback = None,
+) -> Path:
+    """Download a YOLO-E text encoder into MODELS_DIR."""
+    filename, expected = YOLOE_TEXT_ENCODERS.get(
+        variant, YOLOE_TEXT_ENCODERS[DEFAULT_YOLOE_TEXT_VARIANT]
+    )
+    target = Path(MODELS_DIR) / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".part")
+    url = (
+        "https://github.com/ultralytics/assets/releases/download/"
+        f"{_YOLOE_ASSET_RELEASE}/{filename}"
+    )
+
+    _report(progress_callback, 0, f"Downloading YOLO-E text encoder ({filename})")
+    try:
+        with requests.get(url, stream=True, timeout=60) as response:
+            response.raise_for_status()
+            total = int(response.headers.get("content-length") or expected)
+            written = 0
+            with open(partial, "wb") as handle:
+                for chunk in response.iter_content(chunk_size=1024 * 512):
+                    if not chunk:
+                        continue
+                    handle.write(chunk)
+                    written += len(chunk)
+                    percent = int((written / max(total, 1)) * 100)
+                    _report(
+                        progress_callback,
+                        min(percent, 99),
+                        f"Downloading text encoder {written // (1024 * 1024)} MB",
+                    )
+    except InterruptedError:
+        partial.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        partial.unlink(missing_ok=True)
+        raise ModelDownloadError(
+            f"Could not download the YOLO-E text encoder from {url}: {exc}"
+        ) from exc
+
+    if partial.stat().st_size != expected:
+        size = partial.stat().st_size
+        partial.unlink(missing_ok=True)
+        raise ModelDownloadError(
+            f"YOLO-E text encoder download was incomplete "
+            f"({size} of {expected} bytes)."
+        )
+
+    os.replace(partial, target)
+    _report(progress_callback, 100, f"YOLO-E text encoder ready: {target}")
+    return target
+
+
+def ensure_yoloe_text_encoder(
+    variant: str = DEFAULT_YOLOE_TEXT_VARIANT,
+    *, progress_callback: ProgressCallback = None,
+) -> Path:
+    """Return the text encoder, downloading it when absent."""
+    status = yoloe_text_encoder_status(variant)
+    if status["present"]:
+        return status["path"]
+    return download_yoloe_text_encoder(
+        variant, progress_callback=progress_callback
+    )

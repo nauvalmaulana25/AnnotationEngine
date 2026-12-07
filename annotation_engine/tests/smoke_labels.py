@@ -164,6 +164,51 @@ check("clicking an instance emits its index", clicks == [2], clicks)
 ll2.instanceDeleteRequested.emit(2)
 check("instance delete signal carries the index", deletes == [2], deletes)
 
+# ------------------------------------------------- layer context menu actions
+layer_menu = ll2._buildInstanceMenu(2, "rectangle")
+layer_actions = layer_menu.property("ae_actions")
+check("layer menu offers rename",
+      "Rename Shape Label…" in [a.text() for a in layer_actions.values()],
+      [a.text() for a in layer_actions.values()])
+for expected in ("Duplicate Shape", "Copy Shape", "Move to Front",
+                 "Move to Back", "Delete Shape", "Select Shape"):
+    check(f"layer menu has {expected}",
+          expected in [a.text() for a in layer_actions.values()],
+          [a.text() for a in layer_actions.values()])
+check("a box cannot be converted to a box",
+      not layer_actions["convert:rectangle"].isEnabled())
+check("a box can be converted to a polygon",
+      layer_actions["convert:polygon"].isEnabled())
+
+polygon_menu = ll2._buildInstanceMenu(3, "polygon")
+polygon_actions = polygon_menu.property("ae_actions")
+check("a segment can be converted to a box",
+      polygon_actions["convert:rectangle"].isEnabled())
+check("a segment cannot be converted to a segment",
+      not polygon_actions["convert:polygon"].isEnabled())
+
+routed = {}
+ll2.instanceRenameRequested.connect(lambda i: routed.setdefault("rename", i))
+ll2.instanceDuplicateRequested.connect(
+    lambda i: routed.setdefault("duplicate", i))
+ll2.instanceCopyRequested.connect(lambda i: routed.setdefault("copy", i))
+ll2.instanceConvertRequested.connect(
+    lambda i, t: routed.setdefault("convert", (i, t)))
+ll2.instanceReorderRequested.connect(
+    lambda i, w: routed.setdefault("reorder", (i, w)))
+for key, expected in (
+    ("rename", ("rename", 2)),
+    ("duplicate", ("duplicate", 2)),
+    ("copy", ("copy", 2)),
+    ("convert:rectangle", ("convert", (2, "rectangle"))),
+    ("front", ("reorder", (2, "front"))),
+    ("back", ("reorder", (2, "back"))),
+):
+    routed.clear()
+    ll2._handleInstanceAction(2, key)
+    check(f"layer menu '{key}' routes to its signal",
+          routed.get(expected[0]) == expected[1], routed)
+
 # ---------------------------------------------------------------- canvas
 from annotation_engine.ui.canvas import AnnotationCanvas
 
@@ -275,6 +320,37 @@ check("convert to polygon", canvas.convertSelectedShapes("polygon"))
 check("converted shape type", canvas.shapes[0].shape_type == "polygon",
       canvas.shapes[0].shape_type)
 check("converted has 4 points", len(canvas.shapes[0].points) == 4)
+
+# The toolbar's Convert to BBox button uses this gate.
+canvas.select_shapes(shapes=[canvas.shapes[0]])
+check("a segment can be converted to a box",
+      canvas.canConvertSelectedTo("rectangle"))
+check("a segment cannot be converted to a segment",
+      not canvas.canConvertSelectedTo("polygon"))
+check("convert back to a box", canvas.convertSelectedShapes("rectangle"))
+check("box shape type", canvas.shapes[0].shape_type == "rectangle",
+      canvas.shapes[0].shape_type)
+
+# Layer reordering (Move to Front / Move to Back in the layer menu).
+canvas.loadShapes([
+    {"label": "a", "points": [[10, 10], [20, 20]], "shape_type": "rectangle"},
+    {"label": "b", "points": [[30, 30], [40, 40]], "shape_type": "rectangle"},
+    {"label": "c", "points": [[50, 50], [60, 60]], "shape_type": "rectangle"},
+])
+canvas.select_shapes(shapes=[canvas.shapes[0]])
+check("move layer to front", canvas.reorderSelectedShapes(to_front=True))
+check("front reorder order",
+      [s.label for s in canvas.shapes] == ["b", "c", "a"],
+      [s.label for s in canvas.shapes])
+canvas.undo()
+check("reorder is undoable",
+      [s.label for s in canvas.shapes] == ["a", "b", "c"],
+      [s.label for s in canvas.shapes])
+canvas.select_shapes(shapes=[canvas.shapes[2]])
+check("move layer to back", canvas.reorderSelectedShapes(to_front=False))
+check("back reorder order",
+      [s.label for s in canvas.shapes] == ["c", "a", "b"],
+      [s.label for s in canvas.shapes])
 
 # lock blocks deletion, unlock restores
 canvas.select_shapes(shapes=list(canvas.shapes))

@@ -15,8 +15,9 @@ config.PROJECTS_DIR = TMP / "projects"
 import annotation_engine.core.database as dbm
 dbm.DATABASE_PATH = config.DATABASE_PATH
 
-from PySide6.QtCore import Qt, QModelIndex, QSize
-from PySide6.QtGui import QPixmap, QColor
+from PySide6.QtCore import Qt, QModelIndex, QSize, QEvent, QPointF
+from PySide6.QtGui import QPixmap, QColor, QMouseEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QAbstractItemView
 
 app = QApplication([])
@@ -190,7 +191,7 @@ check("resolve_label_color falls back to palette",
 
 # ----------------------------------------------------- annotation filters
 from annotation_engine.ui.widgets.image_grid import (
-    ImageFilterProxyModel, ImageGridModel,
+    ImageFilterProxyModel, ImageGridModel, SHAPE_TYPE_FILTERS,
 )
 
 fimages = [
@@ -205,16 +206,28 @@ fimages = [
 ]
 fmodel = ImageGridModel(fimages)
 fmodel.setAnnotationData(annotations={
-    1: [{"label": "box"}, {"label": "box"}],      # duplicate 'box'
-    2: [{"label": "car"}],                         # has 'car'
-    3: [],                                         # none
-    4: [{"label": "box"}, {"label": "person"}],    # has box + person
+    1: [{"label": "box", "shape_type": "rectangle"},
+        {"label": "box", "shape_type": "rectangle"}],   # duplicate 'box'
+    2: [{"label": "car", "shape_type": "rectangle"}],   # has 'car'
+    3: [],                                               # none
+    4: [{"label": "box", "shape_type": "rectangle"},
+        {"label": "person", "shape_type": "point"}],     # box + point
 })
 check("annotationState none", fmodel.annotationState(3) == "none")
 check("annotationState has", fmodel.annotationState(2) == "has")
 check("annotationState duplicate", fmodel.annotationState(1) == "duplicate")
 check("labelCounts for duplicate image",
       fmodel.labelCounts(1) == {"box": 2}, fmodel.labelCounts(1))
+check("shapeTypeCounts per image",
+      fmodel.shapeTypeCounts(4) == {"rectangle": 1, "point": 1},
+      fmodel.shapeTypeCounts(4))
+check("countShapes by type alone",
+      fmodel.countShapes(4, None, "point") == 1)
+check("countShapes by label and type",
+      fmodel.countShapes(4, "person", "point") == 1
+      and fmodel.countShapes(4, "box", "point") == 0)
+check("missing shape type is treated as polygon",
+      fmodel.shapeType({"label": "untyped"}) == "polygon")
 
 fproxy = ImageFilterProxyModel()
 fproxy.setSourceModel(fmodel)
@@ -235,12 +248,35 @@ fproxy.setAnnotationFilter("all")
 fproxy.setLabelFilter(None)
 check("filter: all restores everything", fproxy.rowCount() == 4)
 
+# Shape-type filter: stands alone, and narrows a chosen label.
+fproxy.setAnnotationFilter("has")
+fproxy.setShapeTypeFilter("point")
+check("filter: shape type point", fproxy.rowCount() == 1,
+      fproxy.rowCount())
+fproxy.setLabelFilter("person")
+check("filter: label with that shape type matches", fproxy.rowCount() == 1)
+fproxy.setLabelFilter("box")
+check("filter: label with the wrong shape type is excluded",
+      fproxy.rowCount() == 0, fproxy.rowCount())
+fproxy.setAnnotationFilter("duplicate")
+check("filter: duplicate requires two matching shapes",
+      fproxy.rowCount() == 0, fproxy.rowCount())
+fproxy.setLabelFilter(None)
+fproxy.setShapeTypeFilter("rectangle")
+check("filter: duplicate shape type", fproxy.rowCount() == 1,
+      fproxy.rowCount())
+fproxy.setAnnotationFilter("all")
+fproxy.setShapeTypeFilter(None)
+check("filter: clearing the shape type restores everything",
+      fproxy.rowCount() == 4)
+
 # Widget-level wiring: combos drive the proxy, label combo is populated + gated.
 fw = ImageGridWidget()
 fw.setImages(fimages)
 fw.setAnnotationData(
-    annotations={1: [{"label": "box"}, {"label": "box"}],
-                 2: [{"label": "car"}]},
+    annotations={1: [{"label": "box", "shape_type": "rectangle"},
+                     {"label": "box", "shape_type": "rectangle"}],
+                 2: [{"label": "car", "shape_type": "point"}]},
     label_colors={"box": "#ff0000", "car": "#00ff00", "person": "#0000ff"},
     label_visibility={"box": True, "car": True, "person": True},
 )
@@ -255,6 +291,48 @@ check("duplicate filter enabled label combo", fw.label_filter.isEnabled())
 check("widget duplicate filter matches", fw.proxy_model.rowCount() == 1)
 fw.annotation_filter.setCurrentIndex(fw.annotation_filter.findData("none"))
 check("none filter disables label combo", not fw.label_filter.isEnabled())
+
+# Shape-type combo mirrors the proxy and composes with the label.
+check("shape filter lists the shape types",
+      [fw.shape_filter.itemData(i) for i in range(fw.shape_filter.count())]
+      == [value for _, value in SHAPE_TYPE_FILTERS],
+      [fw.shape_filter.itemData(i) for i in range(fw.shape_filter.count())])
+check("none filter disables the shape combo",
+      not fw.shape_filter.isEnabled())
+check("none filter resets the shape combo",
+      fw.shape_filter.currentIndex() == 0)
+fw.annotation_filter.setCurrentIndex(fw.annotation_filter.findData("all"))
+check("all filter enables the shape combo", fw.shape_filter.isEnabled())
+fw.shape_filter.setCurrentIndex(fw.shape_filter.findData("point"))
+check("widget shape filter keeps images with points",
+      fw.proxy_model.rowCount() == 1, fw.proxy_model.rowCount())
+fw.annotation_filter.setCurrentIndex(fw.annotation_filter.findData("has"))
+fw.label_filter.setCurrentIndex(fw.label_filter.findData("car"))
+check("widget label+shape filter matches",
+      fw.proxy_model.rowCount() == 1, fw.proxy_model.rowCount())
+fw.label_filter.setCurrentIndex(fw.label_filter.findData("box"))
+check("widget label+shape filter mismatch",
+      fw.proxy_model.rowCount() == 0, fw.proxy_model.rowCount())
+fw.annotation_filter.setCurrentIndex(fw.annotation_filter.findData("all"))
+check("a disabled label combo stops filtering",
+      fw.proxy_model.rowCount() == 1, fw.proxy_model.rowCount())
+# A shape filter must not follow the user into another project.
+fw.shape_filter.setCurrentIndex(fw.shape_filter.findData("point"))
+fw.setImages([{"id": 9, "project_id": 2, "filename": "z.jpg",
+               "relative_path": "images/z.jpg", "split": "train"}])
+check("shape filter resets when the project changes",
+      fw.shape_filter.currentIndex() == 0, fw.shape_filter.currentIndex())
+fw.setImages(fimages)
+fw.shape_filter.setCurrentIndex(fw.shape_filter.findData("point"))
+fw.setImages(fimages + [{"id": 5, "project_id": 1, "filename": "e.jpg",
+                         "relative_path": "images/e.jpg", "split": "train"}])
+check("shape filter survives a same-project refresh",
+      fw.shape_filter.currentData() == "point",
+      fw.shape_filter.currentData())
+# Leave clean defaults for the selection tests below.
+fw.setImages(fimages)
+fw.shape_filter.setCurrentIndex(fw.shape_filter.findData(None))
+fw.label_filter.setCurrentIndex(0)
 
 # Grid selection must survive filter toggles (arrow-key navigation context).
 def grid_current_image_id(widget):
@@ -317,7 +395,238 @@ car_widget = window.label_list.list_widget.itemWidget(
 check("label dimmed when absent", car_widget._opacity.opacity() < 1.0,
       car_widget._opacity.opacity())
 
+# ------------------------------------------- Auto-Segment + Convert to BBox
+from PySide6.QtCore import QSettings
+
+toolbar = window.toolbar
+check("toolbar has Auto-Segment",
+      toolbar.auto_segment_action.text() == "Auto-Segment",
+      toolbar.auto_segment_action.text())
+check("toolbar has Convert to BBox",
+      toolbar.convert_to_bbox_action.text().startswith("Convert to BBox"),
+      toolbar.convert_to_bbox_action.text())
+check("toolbar actions are visible",
+      toolbar.auto_segment_action.isVisible()
+      and toolbar.convert_to_bbox_action.isVisible())
+
+# Each action needs its own icon: reusing the drawing tools' glyphs made the
+# buttons read as duplicate tools.
+from annotation_engine.config import ICONS_DIR
+
+check("auto-segment icon exists",
+      (ICONS_DIR / "auto-segment.svg").exists())
+check("convert-to-bbox icon exists",
+      (ICONS_DIR / "convert-to-bbox.svg").exists())
+
+
+def icon_bytes(name):
+    path = ICONS_DIR / name
+    return path.read_bytes() if path.exists() else None
+
+
+check("auto-segment does not reuse the polygon tool icon",
+      icon_bytes("auto-segment.svg") not in (
+          None, icon_bytes("polygon.svg")),
+      "icon file matches polygon.svg")
+check("convert-to-bbox does not reuse the bbox tool icon",
+      icon_bytes("convert-to-bbox.svg") not in (
+          None, icon_bytes("square.svg")),
+      "icon file matches square.svg")
+check("the two new icons differ from each other",
+      icon_bytes("auto-segment.svg") != icon_bytes("convert-to-bbox.svg"))
+check("toolbar actions carry the new icons",
+      not toolbar.auto_segment_action.icon().isNull()
+      and not toolbar.convert_to_bbox_action.icon().isNull())
+
+# ------------------------------------------------ Select Images (batch mode)
+select_action = toolbar.select_images_action
+check("toolbar has Select Images",
+      select_action.text() == "Select Images", select_action.text())
+check("Select Images is checkable", select_action.isCheckable())
+_action_list = toolbar.actions()
+check("Select Images sits right after Delete",
+      _action_list.index(select_action)
+      == _action_list.index(toolbar.delete_action) + 1)
+check("Select Images is available with a project",
+      select_action.isEnabled())
+
+view = window.sidebar.image_grid.list_view
+opened_events = []
+image_selected_events = []
+window.sidebar.imageSelected.connect(image_selected_events.append)
+window.sidebar.imageDoubleClicked.connect(opened_events.append)
+
+
+def click_image(row, modifier=Qt.KeyboardModifier.NoModifier):
+    idx = view.model().index(row, 0)
+    view.scrollTo(idx)
+    app.processEvents()
+    QTest.mouseClick(
+        view.viewport(), Qt.MouseButton.LeftButton, modifier,
+        view.visualRect(idx).center(),
+    )
+    app.processEvents()
+
+
+select_action.setChecked(True)
+app.processEvents()
+check("toggle turns on grid selection mode", window.sidebar.isSelectMode())
+check("selection mode is reflected in the toolbar",
+      toolbar.isSelectImagesEnabled())
+view.selectionModel().clearSelection()
+app.processEvents()
+image_selected_events.clear()
+
+click_image(0)
+check("a plain click selects without opening the image",
+      window.sidebar.getSelectedImageIds() == [img_ids[0]]
+      and not image_selected_events,
+      (window.sidebar.getSelectedImageIds(), image_selected_events))
+click_image(1)
+check("a second click adds to the selection",
+      sorted(window.sidebar.getSelectedImageIds()) == sorted(img_ids),
+      window.sidebar.getSelectedImageIds())
+click_image(0)
+check("clicking a selected image removes it",
+      window.sidebar.getSelectedImageIds() == [img_ids[1]],
+      window.sidebar.getSelectedImageIds())
+
+# Double click opens the image but must not disturb the picked set.  Send the
+# real Qt order (press, release, double-click) rather than QTest.mouseDClick,
+# which reorders the double-click before the press.
+first_idx = view.model().index(0, 0)
+first_center = view.visualRect(first_idx).center()
+QTest.mousePress(
+    view.viewport(), Qt.MouseButton.LeftButton,
+    Qt.KeyboardModifier.NoModifier, first_center,
+)
+QTest.mouseRelease(
+    view.viewport(), Qt.MouseButton.LeftButton,
+    Qt.KeyboardModifier.NoModifier, first_center,
+)
+app.processEvents()
+QApplication.sendEvent(
+    view.viewport(),
+    QMouseEvent(
+        QEvent.Type.MouseButtonDblClick, QPointF(first_center),
+        QPointF(first_center), Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    ),
+)
+app.processEvents()
+check("double click still opens the image",
+      opened_events == [img_ids[0]], opened_events)
+check("double click leaves the selection untouched",
+      window.sidebar.getSelectedImageIds() == [img_ids[1]],
+      window.sidebar.getSelectedImageIds())
+
+# Annotation refreshes during autosave must not wipe the picked set.
+window.sidebar.setSelectedIndices(img_ids)
+app.processEvents()
+window.sidebar.setAnnotationData({})
+app.processEvents()
+check("annotation refresh keeps the picked set",
+      sorted(window.sidebar.getSelectedImageIds()) == sorted(img_ids),
+      window.sidebar.getSelectedImageIds())
+
+select_action.setChecked(False)
+app.processEvents()
+check("toggling off restores normal click behaviour",
+      not window.sidebar.isSelectMode())
+image_selected_events.clear()
+click_image(0)
+check("normal click opens the image again",
+      image_selected_events == [img_ids[0]], image_selected_events)
+
+# The scope dropdowns resolve selection / all / current consistently.
+check("scope current resolves the open image",
+      window._resolveScopeImageIds("current", img_ids) == [window.current_image_id],
+      (window.current_image_id, img_ids))
+check("scope selected resolves the grid selection",
+      window._resolveScopeImageIds("selected", img_ids) == img_ids)
+check("scope all resolves every project image",
+      sorted(window._resolveScopeImageIds("all", [])) == sorted(img_ids))
+check("scope selected ignores ids outside the project",
+      window._resolveScopeImageIds("selected", img_ids + [999999]) == img_ids)
+check("scope can exclude reference images",
+      window._resolveScopeImageIds("selected", img_ids, exclude_ids=[img_ids[0]])
+      == [img_ids[1]])
+
+QSettings().remove("annotation/auto_segment")
+toolbar.setAutoSegment(False)
+check("auto-segment starts off", not toolbar.isAutoSegmentEnabled())
+toolbar.auto_segment_action.setChecked(True)
+check("auto-segment toggle persists",
+      str(QSettings().value("annotation/auto_segment")) == "1",
+      QSettings().value("annotation/auto_segment"))
+restored = mw.MainWindow()
+check("auto-segment is restored on the next start",
+      restored.toolbar.isAutoSegmentEnabled(),
+      restored.toolbar.isAutoSegmentEnabled())
+restored.annotations_dirty = False
+restored.close()
+QSettings().remove("annotation/auto_segment")
+toolbar.setAutoSegment(False)
+
+# Convert to BBox opens a scope dialog; the action stays available whenever a
+# project is loaded, since "all images" needs no selection.
+window.canvas.loadShapes([
+    {"label": "seg", "points": [[10, 10], [60, 10], [60, 40]],
+     "shape_type": "polygon"},
+])
+window.canvas.select_shapes(shapes=[])
+window._refreshConvertToBBoxState()
+check("convert stays available without a selection",
+      toolbar.convert_to_bbox_action.isEnabled())
+
+# The dialog itself does the work; stub it so this test stays headless.
+from annotation_engine.ui.dialogs import convert_to_bbox as ctb
+
+
+class FakeConvertDialog:
+    """Stands in for the modal scope dialog."""
+
+    calls = []
+
+    def __init__(self, *args, **kwargs):
+        self.kwargs = kwargs
+        FakeConvertDialog.calls.append(kwargs)
+
+    def exec(self):
+        return 1
+
+    def scope(self):
+        return ctb.CONVERT_SCOPE_SHAPES
+
+    def selectedLabels(self):
+        return ["seg"]
+
+    def imageIds(self):
+        return [window.current_image_id]
+
+
+mw.ConvertToBBoxDialog = FakeConvertDialog
+window.canvas.select_shapes(shapes=[window.canvas.shapes[0]])
+window.showConvertToBBox()
+app.processEvents()
+check("the dialog receives the live canvas shapes",
+      FakeConvertDialog.calls
+      and FakeConvertDialog.calls[-1]["annotations"][window.current_image_id]
+      is not None, FakeConvertDialog.calls[-1].keys())
+check("the dialog receives the current selection",
+      FakeConvertDialog.calls[-1]["selected_shapes"][0]["shape_type"]
+      == "polygon", FakeConvertDialog.calls[-1]["selected_shapes"])
+check("convert turned the segment into a box",
+      window.canvas.shapes[0].shape_type == "rectangle",
+      window.canvas.shapes[0].shape_type)
+
 window.annotations_dirty = False
+select_action.setChecked(True)
+app.processEvents()
+window.closeProject()
+app.processEvents()
+check("closing a project clears the Select Images toggle",
+      not select_action.isChecked() and not window.sidebar.isSelectMode())
 window.close()
 
 print()

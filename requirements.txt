@@ -15,6 +15,12 @@ requests>=2.31.0
 tqdm>=4.66.0
 paramiko>=3.4.0
 
+# Auto-annotation (YOLO / YOLO-E). YOLO-E 26 checkpoints need >=8.4.0.
+# Text prompting additionally needs the Ultralytics CLIP fork; Ultralytics
+# installs it on first use if it is missing:
+#   pip install git+https://github.com/ultralytics/CLIP.git
+ultralytics>=8.4.0,<9
+
 # LabelMe dependencies (when vendored, these are included in labelme folder)
 # PySide6 already covers Qt dependencies
 
