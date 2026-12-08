@@ -215,6 +215,31 @@ cls_shapes = service.predict("/tmp/img.png", None, 0.25, 0.45)
 check("classify model produces no shapes", cls_shapes == [], cls_shapes)
 
 
+# ------------------------------------------------------- OBB dispatch
+class _FakeObbModel(_FakeModel):
+    task = "obb"
+    names = {0: "plane", 1: "ship"}
+
+    def predict(self, source=None, conf=None, iou=None, device=None,
+                verbose=False):
+        self.calls.append({"conf": conf, "iou": iou, "device": device})
+        return [_ObbResult(
+            [[[10.0, 10.0], [20.0, 8.0], [22.0, 20.0], [12.0, 22.0]]],
+            [0],
+        )]
+
+
+service._model = _FakeObbModel()
+obb_pred = service.predict("/tmp/img.png", ["plane"], 0.25, 0.45)
+check("predict dispatches OBB models", len(obb_pred) == 1, obb_pred)
+check("predict keeps OBB orientation",
+      obb_pred and obb_pred[0]["shape_type"] == "oriented_rectangle"
+      and obb_pred[0]["label"] == "plane", obb_pred)
+service._model = _FakeObbModel()
+check("predict filters OBB classes",
+      service.predict("/tmp/img.png", ["ship"], 0.25, 0.45) == [])
+
+
 # ------------------------------------------------------- model manager
 from annotation_engine.services import model_manager as mm
 
@@ -222,6 +247,8 @@ models_dir = TMP / "models"
 models_dir.mkdir(parents=True, exist_ok=True)
 (models_dir / "yolo11n.pt").write_bytes(b"x")
 (models_dir / "yolo11n-seg.pt").write_bytes(b"x")
+(models_dir / "yolo11n-obb.pt").write_bytes(b"x")
+(models_dir / "mobile_sam.pt").write_bytes(b"x")
 (models_dir / "notes.txt").write_bytes(b"x")
 original_models_dir = mm.MODELS_DIR
 mm.MODELS_DIR = models_dir
@@ -229,9 +256,13 @@ try:
     listed = mm.list_yolo_models()
     check("list_yolo_models scans MODELS_DIR for .pt",
           sorted(Path(p).name for p in listed)
-          == ["yolo11n-seg.pt", "yolo11n.pt"], listed)
+          == ["yolo11n-obb.pt", "yolo11n-seg.pt", "yolo11n.pt"], listed)
     check("list_yolo_models ignores non-pt files",
           all(p.endswith(".pt") for p in listed), listed)
+    check("list_yolo_models keeps OBB checkpoints",
+          "yolo11n-obb.pt" in {Path(p).name for p in listed}, listed)
+    check("list_yolo_models excludes MobileSAM",
+          "mobile_sam.pt" not in {Path(p).name for p in listed}, listed)
 finally:
     mm.MODELS_DIR = original_models_dir
 
@@ -243,10 +274,18 @@ except mm.ModelDownloadError:
 
 
 # ------------------------------------------------------- dialog tab
+from annotation_engine.ui.dialogs import auto_annotate as aa
 from annotation_engine.ui.dialogs.auto_annotate import (
     AutoAnnotateDialog, YOLO_SCOPE_CURRENT, YOLO_SCOPE_SELECTED,
     YOLO_SCOPE_ALL,
 )
+
+# Keep the preset checks deterministic: no local YOLO weights, and preset
+# placeholders point at a path that cannot exist.
+real_list_yolo = aa.list_yolo_models
+real_yolo_model_path = aa.yolo_model_path
+aa.list_yolo_models = lambda: []
+aa.yolo_model_path = lambda name: TMP / "no-models" / Path(name).name
 
 dialog = AutoAnnotateDialog()
 check("YOLO run disabled before load", not dialog.yolo_btn.isEnabled())
@@ -267,12 +306,59 @@ check("YOLO task label shows the task",
       "detect" in dialog.yolo_task_label.text(), dialog.yolo_task_label.text())
 check("YOLO run enabled after load", dialog.yolo_btn.isEnabled())
 
+dialog.setYoloModelInfo("obb", {0: "plane", 1: "ship"})
+check("OBB task gets a friendly name",
+      "Oriented boxes" in dialog.yolo_task_label.text(),
+      dialog.yolo_task_label.text())
+check("OBB classes populate the checklist",
+      sorted(dialog.yolo_label_boxes) == ["plane", "ship"],
+      list(dialog.yolo_label_boxes))
+check("OBB run enabled after load", dialog.yolo_btn.isEnabled())
+
+model_names = [
+    Path(dialog.yolo_model_combo.itemData(i)).name
+    for i in range(dialog.yolo_model_combo.count())
+]
+check("YOLO dropdown offers the OBB preset",
+      "yolo11n-obb.pt" in model_names, model_names)
+obb_index = next(
+    i for i in range(dialog.yolo_model_combo.count())
+    if Path(dialog.yolo_model_combo.itemData(i)).name == "yolo11n-obb.pt"
+)
+dialog.yolo_model_combo.setCurrentIndex(obb_index)
+app.processEvents()
+check("missing preset shows a download prompt",
+      "not downloaded" in dialog.yolo_model_status.text(),
+      dialog.yolo_model_status.text())
+check("download button shown for a missing preset",
+      not dialog.yolo_download_btn.isHidden())
+
+downloads = []
+dialog.downloadYoloModel.connect(downloads.append)
+dialog._emitDownloadYoloModel()
+check("download emits the OBB preset path",
+      downloads and Path(downloads[0]['model_path']).name == "yolo11n-obb.pt",
+      downloads)
+
+fake_model = TMP / "custom-detector.pt"
+fake_model.write_bytes(b"x" * 4096)
+dialog.yolo_model_combo.addItem(fake_model.name, str(fake_model))
+dialog.yolo_model_combo.setCurrentIndex(dialog.yolo_model_combo.count() - 1)
+app.processEvents()
+check("present checkpoint reports ready",
+      "ready" in dialog.yolo_model_status.text().lower(),
+      dialog.yolo_model_status.text())
+check("download button hidden for a present checkpoint",
+      dialog.yolo_download_btn.isHidden())
+
 dialog.setYoloModelInfo("classify", {0: "a", 1: "b"})
 check("classify model keeps run disabled", not dialog.yolo_btn.isEnabled())
 check("classify model reports unsupported",
       "not supported" in dialog.yolo_task_label.text(),
       dialog.yolo_task_label.text())
 dialog.close()
+aa.list_yolo_models = real_list_yolo
+aa.yolo_model_path = real_yolo_model_path
 
 
 # ------------------------------------------------------- window integration
@@ -344,6 +430,63 @@ s1 = window.yoloService("/m/yolo11n.pt", "cpu")
 s2 = window.yoloService("/m/yolo11n.pt", "cpu")
 s3 = window.yoloService("/m/yolo11n.pt", "cuda:0")
 check("yolo service cached by path+device", s1 is s2 and s1 is not s3)
+
+# Download wiring: the dialog signal becomes a managed 'yolo_download' job.
+class _DialogStub:
+    def __init__(self):
+        self.running = []
+        self.refreshed = 0
+
+    def setYoloRunning(self, running):
+        self.running.append(running)
+
+    def _refreshYoloModels(self):
+        self.refreshed += 1
+
+    def refreshYoloStatus(self):
+        self.refreshed += 1
+
+    def setProgress(self, *_args):
+        pass
+
+
+stub = _DialogStub()
+window._auto_annotate_dialog = stub
+jobs = []
+real_run_job = window._runBackgroundJob
+real_download = mw.download_yolo_model
+
+
+def fake_run_job(job_type, worker, on_done, on_error, title=""):
+    result = worker(progress_callback=None)
+    jobs.append((job_type, result))
+    on_done(result)
+    window._finishManagedJob(job_type)
+    return "job"
+
+
+mw.download_yolo_model = lambda name, progress_callback=None: (
+    TMP / "models" / name
+)
+window._runBackgroundJob = fake_run_job
+try:
+    window.downloadYoloModel(
+        {'model_path': str(TMP / "models" / "yolo11n-obb.pt")}
+    )
+finally:
+    window._runBackgroundJob = real_run_job
+    mw.download_yolo_model = real_download
+    window._auto_annotate_dialog = None
+
+check("download handler runs a yolo_download job",
+      jobs and jobs[0][0] == "yolo_download", jobs)
+check("download handler saves under the preset name",
+      jobs and Path(jobs[0][1]).name == "yolo11n-obb.pt", jobs)
+check("download handler refreshes the YOLO tab",
+      stub.refreshed >= 2, stub.refreshed)
+check("download handler clears the running state",
+      stub.running and stub.running[0] is True
+      and stub.running[-1] is False, stub.running)
 
 window.annotations_dirty = False
 window.close()

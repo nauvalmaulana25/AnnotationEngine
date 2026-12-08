@@ -24,6 +24,10 @@ MOBILE_SAM_URL = (
 # Size of the published asset, used to reject truncated downloads.
 MOBILE_SAM_SIZE = 40_728_226
 
+# ".pt" files that live in MODELS_DIR but are not YOLO checkpoints. MobileSAM
+# shares the folder, so the YOLO model picker must not offer it.
+NON_YOLO_CHECKPOINTS = {MOBILE_SAM_FILENAME.lower()}
+
 ProgressCallback = Optional[Callable[[int, str], None]]
 
 
@@ -184,15 +188,20 @@ _YOLOE_ASSET_RELEASE = "v8.4.0"
 
 
 def list_yolo_models(*, prefix: Optional[str] = None) -> List[str]:
-    """Return the full paths of ``*.pt`` checkpoints present in MODELS_DIR.
+    """Return the full paths of ``*.pt`` YOLO checkpoints in MODELS_DIR.
 
     YOLO-E checkpoints are excluded by default: they need the ``YOLOE`` loader
     and would fail in the plain YOLO tab. Pass ``prefix="yoloe"`` to list them.
+    Other ``.pt`` assets in the same folder (MobileSAM) are never YOLO models
+    and are filtered out as well.
     """
     models_dir = Path(MODELS_DIR)
     if not models_dir.is_dir():
         return []
-    names = [p for p in models_dir.glob("*.pt") if p.is_file()]
+    names = [
+        p for p in models_dir.glob("*.pt")
+        if p.is_file() and p.name.lower() not in NON_YOLO_CHECKPOINTS
+    ]
     if prefix is None:
         names = [p for p in names if not p.name.lower().startswith("yoloe")]
     else:

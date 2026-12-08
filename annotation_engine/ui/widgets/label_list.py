@@ -20,6 +20,7 @@ class LabelItemWidget(QWidget):
     colorChanged = Signal(str, str)
     visibilityChanged = Signal(str, bool)
     contextMenuRequested = Signal(str, QPoint)
+    obbRotateRequested = Signal(str, int)   # label, +90 / -90
 
     def __init__(self, label: str, color: str, visible: bool = True, parent=None):
         super().__init__(parent)
@@ -80,10 +81,23 @@ class LabelItemWidget(QWidget):
         self.count_label.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.count_label)
 
+        # Oriented-box direction controls.  Only shown for labels that actually
+        # hold oriented rectangles on this image, so plain bbox/polygon labels
+        # keep their usual compact row.
+        self.rotate_ccw_btn = self._makeRotateButton(
+            "rotate-ccw.svg", "Turn the box arrow anticlockwise 90°", -90
+        )
+        self.rotate_cw_btn = self._makeRotateButton(
+            "rotate-cw.svg", "Turn the box arrow clockwise 90°", 90
+        )
+        layout.addWidget(self.rotate_ccw_btn)
+        layout.addWidget(self.rotate_cw_btn)
+
         # Right-clicking any child (including the buttons, which swallow
         # context menu events) still opens the row's context menu.
         for child in (
-            self.visible_cb, self.color_btn, self.label_text, self.count_label
+            self.visible_cb, self.color_btn, self.label_text, self.count_label,
+            self.rotate_ccw_btn, self.rotate_cw_btn,
         ):
             child.installEventFilter(self)
 
@@ -91,6 +105,35 @@ class LabelItemWidget(QWidget):
         self._opacity = QGraphicsOpacityEffect(self)
         self._opacity.setOpacity(1.0)
         self.setGraphicsEffect(self._opacity)
+
+    def _makeRotateButton(self, icon_name: str, tip: str, degrees: int):
+        """Build one of the OBB arrow-rotation buttons (hidden by default)."""
+        button = QPushButton()
+        button.setFlat(True)
+        button.setFixedSize(22, 22)
+        button.setIconSize(QSize(16, 16))
+        button.setStyleSheet(
+            "QPushButton { padding: 0; border: none; background: transparent;"
+            " min-height: 0; min-width: 0; }"
+            "QPushButton:hover { background-color: rgba(127, 127, 127, 0.18);"
+            " border-radius: 4px; }"
+        )
+        icon_path = ICONS_DIR / icon_name
+        button.setIcon(QIcon(str(icon_path)) if icon_path.exists() else QIcon())
+        button.setToolTip(tip)
+        button.setVisible(False)
+        button.clicked.connect(
+            lambda checked=False, d=degrees: self.obbRotateRequested.emit(
+                self.label, d
+            )
+        )
+        return button
+
+    def setObbControlsVisible(self, visible: bool):
+        """Show the arrow-rotation buttons only for oriented-box labels."""
+        visible = bool(visible)
+        self.rotate_ccw_btn.setVisible(visible)
+        self.rotate_cw_btn.setVisible(visible)
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.ContextMenu:
@@ -161,6 +204,7 @@ class LabelListWidget(QWidget):
     instanceCopyRequested = Signal(int)
     instanceConvertRequested = Signal(int, str)   # index, target shape type
     instanceReorderRequested = Signal(int, str)   # index, "front" | "back"
+    obbRotateRequested = Signal(str, int)         # label, +90 / -90
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -251,6 +295,7 @@ class LabelListWidget(QWidget):
         widget.visibilityChanged.connect(self._onLabelVisibilityChanged)
         widget.colorChanged.connect(self._onLabelColorChanged)
         widget.contextMenuRequested.connect(self.showLabelMenu)
+        widget.obbRotateRequested.connect(self.obbRotateRequested)
         
         self.list_widget.addTopLevelItem(item)
         self.list_widget.setItemWidget(item, 0, widget)
@@ -367,6 +412,12 @@ class LabelListWidget(QWidget):
             child.setToolTip(0, text)
             item.addChild(child)
         item.setExpanded(was_expanded)
+        # The arrow controls only make sense where oriented boxes exist.
+        widget = self.list_widget.itemWidget(item, 0)
+        if widget is not None:
+            widget.setObbControlsVisible(
+                any(kind == "oriented_rectangle" for _, kind in entries)
+            )
     
     def setSelectedLabels(self, labels: List[str]):
         """Highlight the top-level rows for the given labels."""
@@ -529,6 +580,11 @@ class LabelListWidget(QWidget):
         select_action = menu.addAction("Select Shapes")
         delete_action = menu.addAction("Delete Shapes")
         menu.addSeparator()
+        rotate_cw = rotate_ccw = None
+        if self.labelHasOrientedBoxes(label):
+            rotate_cw = menu.addAction("Turn Box Arrow Clockwise 90°")
+            rotate_ccw = menu.addAction("Turn Box Arrow Anticlockwise 90°")
+            menu.addSeparator()
         rename_action = menu.addAction("Rename Label...")
         remove_action = menu.addAction("Remove Label")
 
@@ -537,10 +593,21 @@ class LabelListWidget(QWidget):
             self.selectShapesRequested.emit(label)
         elif chosen is delete_action:
             self.deleteShapesRequested.emit(label)
+        elif rotate_cw is not None and chosen is rotate_cw:
+            self.obbRotateRequested.emit(label, 90)
+        elif rotate_ccw is not None and chosen is rotate_ccw:
+            self.obbRotateRequested.emit(label, -90)
         elif chosen is rename_action:
             self.renameLabelRequested.emit(label)
         elif chosen is remove_action:
             self.removeLabelRequested.emit(label)
+
+    def labelHasOrientedBoxes(self, label: str) -> bool:
+        """Whether this label has oriented boxes on the current image."""
+        return any(
+            kind == "oriented_rectangle"
+            for _, kind in self.instances.get(label, [])
+        )
 
     def labelCount(self, label: str) -> int:
         """Return the recorded shape count for a label."""

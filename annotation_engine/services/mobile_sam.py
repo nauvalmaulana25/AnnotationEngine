@@ -26,6 +26,7 @@ from annotation_engine.services.model_manager import (
     mobile_sam_path,
     mobile_sam_status,
 )
+from annotation_engine.services.obb_refine import canonical_oriented_points
 
 ProgressCallback = Optional[Callable[[int, str], None]]
 
@@ -66,6 +67,33 @@ def mask_to_polygon(mask: np.ndarray) -> List[List[float]]:
     points = [[float(pt[0][0]), float(pt[0][1])] for pt in simplified]
     # A polygon needs at least three points to be drawable.
     return points if len(points) >= 3 else []
+
+
+def mask_to_oriented_points(mask: np.ndarray) -> List[List[float]]:
+    """Fit the minimum-area rotated rectangle around a binary mask.
+
+    MobileSAM knows which pixels belong to an object, not which way it faces.
+    The rotation is pure geometry: ``cv2.minAreaRect`` finds the smallest
+    rotated rectangle enclosing the mask's largest contour, and ``boxPoints``
+    turns it into four corners.  A round or square mask gives a near-square
+    rectangle whose angle is arbitrary, but the box is still tight.
+
+    Returns an empty list when the mask has no contour above
+    :data:`MIN_MASK_AREA`, so speckle cannot produce a meaningless box.
+    """
+    binary = (np.asarray(mask) > 0.5).astype(np.uint8)
+    contours, _ = cv2.findContours(
+        binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    if not contours:
+        return []
+
+    contour = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(contour) < MIN_MASK_AREA:
+        return []
+
+    corners = cv2.boxPoints(cv2.minAreaRect(contour))
+    return canonical_oriented_points(corners)
 
 
 class MobileSAMService:
@@ -372,6 +400,41 @@ class MobileSAMService:
                 skipped.append(label or f"box {index}")
                 continue
             results.append((index, label, polygon))
+        self.last_skipped_labels = skipped
+        return results
+
+    def segment_oriented(
+        self,
+        image_path: str,
+        boxes: List[List[float]],
+        labels: List[str],
+        progress_callback: ProgressCallback = None,
+        min_score: float = 0.0,
+    ) -> List[Tuple[int, str, List[List[float]]]]:
+        """Segment boxes and fit one oriented rectangle per mask.
+
+        Mirrors :meth:`segment_labeled`, but each result is the mask's
+        minimum-area rotated rectangle (four corners) rather than a contour
+        polygon.  The prompt order is preserved so the caller can tell which
+        detection produced which box.
+
+        Returns:
+            ``(prompt_index, label, corners)`` per usable mask.  Masks with no
+            drawable contour are omitted and recorded in
+            ``self.last_skipped_labels``.
+        """
+        masks = self.segment(
+            image_path, boxes, progress_callback, min_score=min_score
+        )
+        results: List[Tuple[int, str, List[List[float]]]] = []
+        skipped: List[str] = []
+        for index, mask in enumerate(masks):
+            corners = mask_to_oriented_points(mask)
+            label = labels[index] if index < len(labels) else ''
+            if not corners:
+                skipped.append(label or f"box {index}")
+                continue
+            results.append((index, label, corners))
         self.last_skipped_labels = skipped
         return results
 

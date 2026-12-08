@@ -12,6 +12,7 @@ from PySide6.QtGui import QAction, QColor, QPixmap
 from PySide6.QtWidgets import QInputDialog, QMenu
 
 from annotation_engine.config import ANNOTATION_COLORS, ANNOTATION_SETTINGS
+from annotation_engine.services.obb_refine import rotate_obb_points
 from annotation_engine.ui.colors import resolve_label_color
 
 # Import LabelMe components. LabelMe >= 7 uses the private package layout and a
@@ -1594,6 +1595,59 @@ class AnnotationCanvas(LabelMeCanvas):
         self.selectionChanged.emit(self.getSelectedIndices())
         self.update()
         return len(removed)
+
+    def rotateObbDirectionByLabel(self, label: str, degrees: int) -> int:
+        """Turn the direction arrow of this label's oriented boxes by ``degrees``.
+
+        The arrow LabelMe draws follows ``points[0] -> points[1]``, so rotating
+        it means starting the corner ring at a different corner.  The rectangle
+        itself never moves: the same four corners are stored in a different
+        order, which is one undoable edit.
+
+        Selected oriented boxes win, so a single wrong arrow can be fixed from
+        the sidebar's layer rows; otherwise every oriented box of the label is
+        turned.  Locked shapes are left alone.
+        """
+        def is_rotatable(shape) -> bool:
+            points = getattr(shape, "points", None)
+            return (
+                getattr(shape, "shape_type", "") == "oriented_rectangle"
+                and points is not None
+                and len(points) == 4
+                and not getattr(shape, "locked", False)
+            )
+
+        candidates = [
+            shape for shape in self._shapesWithLabel(label)
+            if is_rotatable(shape)
+        ]
+        if not candidates:
+            return 0
+
+        selected = [
+            shape for shape in (getattr(self, "selected_shapes", []) or [])
+            if any(shape is candidate for candidate in candidates)
+        ]
+        targets = selected or candidates
+        chosen = {id(shape) for shape in targets}
+
+        new_shapes: List[Any] = []
+        rotated: List[Any] = []
+        for shape in self.shapes:
+            if id(shape) not in chosen:
+                new_shapes.append(shape)
+                continue
+            copy = shape.copy()
+            copy.points = rotate_obb_points(shape.points, degrees)
+            # Remember the manual choice so the normaliser leaves it alone.
+            copy.flags = {**(shape.flags or {}), "direction": "manual"}
+            new_shapes.append(copy)
+            rotated.append(copy)
+
+        if not rotated:
+            return 0
+        self._commitShapes(new_shapes, select=rotated)
+        return len(rotated)
 
     def renameLabelCategory(self, old: str, new: str) -> int:
         """Rename every unlocked shape carrying the old label."""

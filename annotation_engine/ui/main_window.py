@@ -82,6 +82,10 @@ from annotation_engine.services.ssh_client import (
 )
 from annotation_engine.services.thumbnail_prefetcher import ThumbnailPrefetcher
 from annotation_engine.services.export_service import ExportService
+from annotation_engine.services.obb_refine import (
+    fallback_rectangle_shape,
+    oriented_shape,
+)
 from annotation_engine.services.ssh_sync import sync_project
 from annotation_engine.services.model_manager import (
     ModelDownloadError,
@@ -134,6 +138,7 @@ class MainWindow(QMainWindow):
         self._local_grounding_dino: dict = {}
         self._grounding_dino_job: Optional[str] = None
         self._grounding_dino_mode: Optional[str] = None
+        self._prompt_obb_job: Optional[str] = None
         self._ssh_clients: dict = {}
         self._prefetcher: Optional[ThumbnailPrefetcher] = None
         self._prefetch_project_id: Optional[int] = None
@@ -338,6 +343,7 @@ class MainWindow(QMainWindow):
         self.label_list.labelVisibilityChanged.connect(self.onLabelVisibilityChanged)
         self.label_list.labelColorChanged.connect(self.onLabelColorChanged)
         self.label_list.selectShapesRequested.connect(self.onLabelSelectShapes)
+        self.label_list.obbRotateRequested.connect(self.onLabelRotateObb)
         self.label_list.deleteShapesRequested.connect(self.onLabelDeleteShapes)
         self.label_list.removeLabelRequested.connect(self.onLabelRemove)
         self.label_list.renameLabelRequested.connect(self.onLabelRename)
@@ -1447,6 +1453,22 @@ class MainWindow(QMainWindow):
     def onLabelSelectShapes(self, label: str):
         self.canvas.selectShapesByLabel(label)
 
+    def onLabelRotateObb(self, label: str, degrees: int):
+        """Turn a label's oriented-box arrows; the rectangle stays put."""
+        if not label or not self.canvas:
+            return
+        count = self.canvas.rotateObbDirectionByLabel(label, degrees)
+        if not count:
+            self.status_bar.showMessage(
+                f"{label}: no oriented boxes to rotate", 3000
+            )
+            return
+        self._afterShapeHistoryChange()
+        arrow = "clockwise" if degrees > 0 else "anticlockwise"
+        self.status_bar.showMessage(
+            f"{label}: turned {count} box arrow(s) {arrow} 90°", 4000
+        )
+
     def _selectCanvasShape(self, index: int) -> bool:
         """Select one shape by index; False when it no longer exists."""
         if not self.canvas or not (0 <= index < len(self.canvas.shapes)):
@@ -1701,10 +1723,12 @@ class MainWindow(QMainWindow):
         dialog.downloadMobileSAM.connect(self.downloadMobileSamModel)
         dialog.runYolo.connect(self.runYolo)
         dialog.loadYoloModel.connect(self.loadYoloModel)
+        dialog.downloadYoloModel.connect(self.downloadYoloModel)
         dialog.runYoloe.connect(self.runYoloe)
         dialog.downloadYoloeModel.connect(self.downloadYoloeModel)
         dialog.downloadYoloeTextEncoder.connect(self.downloadYoloeTextEncoder)
         dialog.runGroundingDINO.connect(self.runGroundingDINO)
+        dialog.runPromptObb.connect(self.runPromptObb)
         dialog.runKeypoints.connect(self.runKeypoints)
         dialog.annotateReference.connect(self._requestReferenceAnnotation)
         self._auto_annotate_dialog = dialog
@@ -2522,6 +2546,40 @@ class MainWindow(QMainWindow):
             dialog.setYoloRunning(True)
         self._runBackgroundJob(
             'yolo_load', worker, on_done, on_error, title="Loading YOLO model",
+        )
+
+    def downloadYoloModel(self, options: dict):
+        """Download a preset YOLO checkpoint into the models folder."""
+        path = options.get('model_path')
+        if not path:
+            return
+        name = os.path.basename(path)
+        dialog = self._auto_annotate_dialog
+
+        def worker(progress_callback=None):
+            return str(download_yolo_model(
+                name, progress_callback=progress_callback
+            ))
+
+        def on_done(saved: str):
+            if dialog is not None:
+                dialog._refreshYoloModels()
+                dialog.setProgress(100, "YOLO checkpoint ready")
+            self.status_bar.showMessage(
+                f"YOLO model saved to {saved}", 5000
+            )
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self, "Download Failed",
+                f"Could not download the YOLO model:\n{message}",
+            )
+
+        if dialog is not None:
+            dialog.setYoloRunning(True)
+        self._runBackgroundJob(
+            'yolo_download', worker, on_done, on_error,
+            title=f"Downloading {name}",
         )
 
     def runYolo(self, options: dict):
@@ -3809,6 +3867,178 @@ class MainWindow(QMainWindow):
         else:
             self.status_bar.showMessage("Grounding DINO found no objects", 5000)
 
+    # ------------------------------------------------------------------
+    # Prompt OBB (Grounding DINO -> MobileSAM -> min-area rotated box)
+    # ------------------------------------------------------------------
+    def runPromptObb(self, options: dict):
+        """Run the Grounding DINO → MobileSAM → oriented-box pipeline.
+
+        DINO supplies an axis-aligned box per prompted object, MobileSAM turns
+        each box into a mask, and ``cv2.minAreaRect`` fits the mask's tight
+        rotated rectangle.  The mask is what supplies the geometry; neither
+        model knows which way the object faces.
+        """
+        if not self.current_project_id:
+            return
+        prompts = [p for p in (options.get('prompts') or []) if p]
+        if not prompts:
+            return
+
+        threshold = float(options.get('threshold') or 0.3)
+        min_mask_score = float(options.get('min_mask_score') or 0.0)
+        fallback_box = bool(options.get('fallback_box', True))
+        device = options.get('device') or 'auto'
+        scope = options.get('scope') or 'current'
+        mode = options.get('mode') or self.groundingDinoMode()
+
+        api_key = ''
+        if mode == 'cloud':
+            api_key = self._hfApiKey()
+            if not api_key:
+                QMessageBox.warning(
+                    self, "Prompt OBB",
+                    "Cloud mode requires a Hugging Face API key.\n"
+                    "Set it in Settings → API Keys.",
+                )
+                return
+            scope = 'current'  # cloud processes one image at a time
+
+        image_ids = self._resolveScopeImageIds(
+            scope, options.get('image_ids')
+        )
+        if not image_ids:
+            self._warnEmptyScope(scope, "Prompt OBB")
+            return
+
+        self._flushAutosave()
+
+        tasks = []
+        for image_id in image_ids:
+            image = get_image(image_id)
+            if not image:
+                continue
+            project = get_project(self.current_project_id)
+            if not project:
+                return
+            tasks.append({
+                'image_id': image_id,
+                'image_path': os.path.join(project['base_path'], image['relative_path']),
+            })
+        if not tasks:
+            return
+
+        text_prompt = ', '.join(prompts)
+
+        def worker(progress_callback=None):
+            if mode == 'local':
+                detector = self.localGroundingDinoService(device)
+                device_label = detector.device_description
+            else:
+                detector = GroundingDINOSync(api_key)
+                device_label = 'cloud'
+            segmenter = self.mobileSamService(device)
+            results = {}
+            fallback_count = 0
+            dropped_count = 0
+            total = len(tasks)
+
+            for index, task in enumerate(tasks):
+                def report(percent, message, _i=index):
+                    overall = int(((_i + percent / 100) / total) * 100)
+                    progress_callback(overall, message)
+
+                # DINO owns the first 45% of an image and MobileSAM the rest:
+                # a mask cannot exist before its box does.
+                def detect_report(percent, message, _report=report):
+                    _report(int(percent * 0.45), message)
+
+                def segment_report(percent, message, _report=report):
+                    _report(45 + int(percent * 0.55), message)
+
+                shapes = []
+                try:
+                    if mode == 'local':
+                        detections = detector.detect(
+                            task['image_path'], prompts, threshold,
+                            detect_report,
+                        )
+                    else:
+                        detections = detector.detect(
+                            task['image_path'], text_prompt, threshold,
+                            detect_report,
+                        )
+                    usable = [
+                        (det.get('box') or [], det.get('label') or 'object')
+                        for det in detections
+                        if len(det.get('box') or []) >= 4
+                    ]
+                    if usable:
+                        entries = segmenter.segment_oriented(
+                            task['image_path'],
+                            [box[:4] for box, _ in usable],
+                            [label for _, label in usable],
+                            segment_report,
+                            min_score=min_mask_score,
+                        )
+                        used = set()
+                        for prompt_index, label, corners in entries:
+                            used.add(prompt_index)
+                            shapes.append(oriented_shape(label, corners))
+                        missing = len(usable) - len(used)
+                        if missing:
+                            if fallback_box:
+                                for prompt_index, (box, label) in enumerate(usable):
+                                    if prompt_index in used:
+                                        continue
+                                    shapes.append(
+                                        fallback_rectangle_shape(label, box)
+                                    )
+                                fallback_count += missing
+                            else:
+                                dropped_count += missing
+                except Exception as exc:
+                    # One unreadable image must not abort a multi-image run.
+                    logger.warning(
+                        "Prompt OBB failed on image %s: %s",
+                        task['image_id'], exc,
+                    )
+                    shapes = []
+
+                results[task['image_id']] = shapes
+
+            return {
+                'results': results,
+                'mode': mode,
+                'device': device_label,
+                'fallback_count': fallback_count,
+                'dropped_count': dropped_count,
+            }
+
+        def on_done(result: dict):
+            added = self._applyGeneratedShapes(result, "Prompt OBB")
+            notes = []
+            fallbacks = result.get('fallback_count') or 0
+            dropped = result.get('dropped_count') or 0
+            if fallbacks:
+                notes.append(f"{fallbacks} box(es) kept axis-aligned")
+            if dropped:
+                notes.append(f"{dropped} box(es) dropped (no mask)")
+            if added and notes:
+                self.status_bar.showMessage(
+                    f"Prompt OBB added {added} shape(s); " + ", ".join(notes),
+                    6000,
+                )
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self, "Prompt OBB Failed", f"Inference failed:\n{message}"
+            )
+
+        self._prompt_obb_job = self._runBackgroundJob(
+            'prompt_obb', worker, on_done, on_error,
+            title="Running Prompt OBB",
+        )
+
     def _runBackgroundJob(self, job_type: str, worker, on_done, on_error,
                           *, title: str) -> str:
         """Run ``worker`` off the UI thread and report its outcome.
@@ -3831,10 +4061,14 @@ class MainWindow(QMainWindow):
             self._auto_annotate_dialog.setMobileSamRunning(True)
         if job_type == 'yolo' and self._auto_annotate_dialog is not None:
             self._auto_annotate_dialog.setYoloRunning(True)
+        if job_type == 'yolo_download' and self._auto_annotate_dialog is not None:
+            self._auto_annotate_dialog.setYoloRunning(True)
         if job_type == 'yoloe' and self._auto_annotate_dialog is not None:
             self._auto_annotate_dialog.setYoloeRunning(True)
         if job_type == 'grounding_dino' and self._auto_annotate_dialog is not None:
             self._auto_annotate_dialog.setGroundingDinoRunning(True)
+        if job_type == 'prompt_obb' and self._auto_annotate_dialog is not None:
+            self._auto_annotate_dialog.setPromptObbRunning(True)
         if job_type == 'dinov2_keypoint' and self._auto_annotate_dialog is not None:
             self._auto_annotate_dialog.setKeypointsRunning(True)
         if job_type == 'sync':
@@ -3900,6 +4134,10 @@ class MainWindow(QMainWindow):
             self._yolo_job = None
             if self._auto_annotate_dialog is not None:
                 self._auto_annotate_dialog.setYoloRunning(False)
+        elif job_type == 'yolo_download':
+            if self._auto_annotate_dialog is not None:
+                self._auto_annotate_dialog.refreshYoloStatus()
+                self._auto_annotate_dialog.setYoloRunning(False)
         elif job_type == 'yoloe':
             self._yoloe_job = None
             if self._auto_annotate_dialog is not None:
@@ -3912,6 +4150,10 @@ class MainWindow(QMainWindow):
             self._grounding_dino_job = None
             if self._auto_annotate_dialog is not None:
                 self._auto_annotate_dialog.setGroundingDinoRunning(False)
+        elif job_type == 'prompt_obb':
+            self._prompt_obb_job = None
+            if self._auto_annotate_dialog is not None:
+                self._auto_annotate_dialog.setPromptObbRunning(False)
         elif job_type == 'dinov2_keypoint':
             self._keypoint_job = None
             if self._auto_annotate_dialog is not None:

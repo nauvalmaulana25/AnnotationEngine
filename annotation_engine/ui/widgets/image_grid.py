@@ -9,7 +9,7 @@ from typing import List, Dict, Optional
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QListView, QAbstractItemView,
     QStyledItemDelegate, QStyleOptionViewItem, QLabel, QPushButton,
-    QComboBox, QLineEdit, QToolBar, QMenu
+    QComboBox, QLineEdit, QSpinBox, QToolBar, QMenu
 )
 from PySide6.QtCore import (
     Qt, Signal, Slot, QSize, QRect, QModelIndex, QSortFilterProxyModel,
@@ -427,12 +427,16 @@ class ImageGridModel(QAbstractListModel):
             count += 1
         return count
 
-    def annotationState(self, image_id: int) -> str:
-        """Classify an image: 'none', 'has', or 'duplicate'."""
+    def annotationState(self, image_id: int, minimum: int = 2) -> str:
+        """Classify an image: 'none', 'has', or 'duplicate'.
+
+        ``minimum`` is the instance count a label needs to count as a
+        duplicate; the sidebar exposes it as an adjustable threshold.
+        """
         counts = self.labelCounts(image_id)
         if not counts:
             return 'none'
-        if any(n >= 2 for n in counts.values()):
+        if any(n >= max(2, int(minimum)) for n in counts.values()):
             return 'duplicate'
         return 'has'
 
@@ -606,6 +610,8 @@ class ImageFilterProxyModel(QSortFilterProxyModel):
         self._annotation = "all"  # "all" | "has" | "none" | "duplicate"
         self._label = None        # a specific label name, or None for "Any"
         self._shape_type = None   # a LabelMe shape_type, or None for "Any"
+        # Instance count that makes a label / shape type a "duplicate".
+        self._duplicate_threshold = 2
 
     def setSearch(self, text: str):
         self._search = (text or "").strip().lower()
@@ -627,6 +633,17 @@ class ImageFilterProxyModel(QSortFilterProxyModel):
         self._shape_type = shape_type or None
         self.invalidateFilter()
 
+    def setDuplicateThreshold(self, minimum: int):
+        """Set the instance count required by the duplicate filter."""
+        threshold = max(2, int(minimum))
+        if threshold == self._duplicate_threshold:
+            return
+        self._duplicate_threshold = threshold
+        self.invalidateFilter()
+
+    def duplicateThreshold(self) -> int:
+        return self._duplicate_threshold
+
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         model = self.sourceModel()
         index = model.index(source_row, 0, source_parent)
@@ -647,7 +664,9 @@ class ImageFilterProxyModel(QSortFilterProxyModel):
             return False
 
         if self._annotation != "all":
-            state = model.annotationState(image['id'])
+            state = model.annotationState(
+                image['id'], self._duplicate_threshold
+            )
             if self._annotation == "none" and state != "none":
                 return False
             if self._annotation == "has" and state == "none":
@@ -658,7 +677,10 @@ class ImageFilterProxyModel(QSortFilterProxyModel):
         if self._label is not None or self._shape_type is not None:
             # A label and a shape type narrow each other; either can stand
             # alone. "Duplicate" keeps its per-label meaning, now per label+type.
-            needed = 2 if self._annotation == "duplicate" else 1
+            needed = (
+                self._duplicate_threshold
+                if self._annotation == "duplicate" else 1
+            )
             count = model.countShapes(
                 image['id'], self._label, self._shape_type
             )
@@ -826,6 +848,23 @@ class ImageGridWidget(QWidget):
         self.label_filter.currentIndexChanged.connect(self._onFilterComboChanged)
         annot_layout.addWidget(self.label_filter)
         
+        # Duplicate threshold: how many instances of the chosen label / shape
+        # type an image needs before the "Duplicate labels" filter keeps it.
+        self.duplicate_threshold = QSpinBox()
+        self.duplicate_threshold.setRange(2, 999)
+        self.duplicate_threshold.setValue(2)
+        self.duplicate_threshold.setPrefix("≥ ")
+        self.duplicate_threshold.setFixedWidth(68)
+        self.duplicate_threshold.setToolTip(
+            "Show images where the matching label or shape type appears at "
+            "least this many times"
+        )
+        self.duplicate_threshold.setEnabled(False)
+        self.duplicate_threshold.valueChanged.connect(
+            self._onDuplicateThresholdChanged
+        )
+        annot_layout.addWidget(self.duplicate_threshold)
+        
         layout.addLayout(annot_layout)
         
         # Shape-type filter: works alone or narrows the chosen label, e.g.
@@ -878,12 +917,20 @@ class ImageGridWidget(QWidget):
         # images (e.g. "Point" on a project annotated with boxes only).
         if previous_project is not None and previous_project != self.project_id:
             self._resetShapeFilter()
+            self._resetDuplicateThreshold()
 
     def _resetShapeFilter(self):
         """Return the shape-type filter to "Any shape type"."""
         self.shape_filter.blockSignals(True)
         self.shape_filter.setCurrentIndex(0)
         self.shape_filter.blockSignals(False)
+
+    def _resetDuplicateThreshold(self):
+        """Return the duplicate filter to its default of two instances."""
+        self.duplicate_threshold.blockSignals(True)
+        self.duplicate_threshold.setValue(2)
+        self.duplicate_threshold.blockSignals(False)
+        self.proxy_model.setDuplicateThreshold(2)
 
     def setImageFetcher(self, fetcher):
         """Set an on-demand image fetch callback for remote projects."""
@@ -943,6 +990,7 @@ class ImageGridWidget(QWidget):
 
         category = self.annotation_filter.currentData()
         self.label_filter.setEnabled(category in ("has", "duplicate"))
+        self.duplicate_threshold.setEnabled(category == "duplicate")
         # "No labels" can never contain a shape, so a stale type filter would
         # silently hide every row. Reset it instead of leaving it dead.
         self.shape_filter.setEnabled(category != "none")
@@ -962,6 +1010,12 @@ class ImageGridWidget(QWidget):
         self.filterImages()
         self.list_view.setFocus()
 
+    def _onDuplicateThresholdChanged(self, value: int):
+        """Apply a new duplicate instance threshold and re-filter."""
+        self.proxy_model.setDuplicateThreshold(value)
+        self.filterImages()
+        self.list_view.setFocus()
+
     def _onOverlayToggled(self, checked: bool):
         self.model.setShowOverlays(checked)
 
@@ -975,6 +1029,7 @@ class ImageGridWidget(QWidget):
         self.model.setImages([])
         self.project_id = None
         self._resetShapeFilter()
+        self._resetDuplicateThreshold()
     
     def setViewMode(self, mode: str):
         """Set view mode (grid or list)."""
@@ -1011,6 +1066,9 @@ class ImageGridWidget(QWidget):
         self.proxy_model.setShapeTypeFilter(
             self.shape_filter.currentData()
             if self.shape_filter.isEnabled() else None
+        )
+        self.proxy_model.setDuplicateThreshold(
+            self.duplicate_threshold.value()
         )
         # Keep the current image selected: a filter change resets the view's
         # current index, which would otherwise leave no image highlighted.

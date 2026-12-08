@@ -236,12 +236,14 @@ class AutoAnnotateDialog(QDialog):
     
     # Signals
     runGroundingDINO = Signal(dict)
+    runPromptObb = Signal(dict)
     runMobileSAM = Signal(dict)
     downloadMobileSAM = Signal()
     runKeypoints = Signal(dict)
     annotateReference = Signal(int)
     runYolo = Signal(dict)
     loadYoloModel = Signal(dict)
+    downloadYoloModel = Signal(dict)
     runYoloe = Signal(dict)
     downloadYoloeModel = Signal(dict)
     downloadYoloeTextEncoder = Signal(dict)
@@ -275,6 +277,7 @@ class AutoAnnotateDialog(QDialog):
         self._yoloe_model_present = False
         self._yoloe_encoder_present = False
         self._yoloe_reference_ready = False
+        self._prompt_obb_running = False
         
         self.setWindowTitle("Auto Annotate")
         self.setModal(True)
@@ -400,6 +403,9 @@ class AutoAnnotateDialog(QDialog):
                 f"Will be saved to: {status['path']}"
             )
             self.sam_download_btn.setVisible(True)
+        # The Prompt OBB tab shows the same checkpoint state.
+        if hasattr(self, "prompt_obb_status"):
+            self.refreshPromptObbStatus()
     
     def setupUI(self):
         layout = QVBoxLayout(self)
@@ -457,6 +463,98 @@ class AutoAnnotateDialog(QDialog):
         gdino_layout.addRow(gdino_btn)
         
         tabs.addTab(gdino_tab, "Grounding DINO")
+        
+        # Prompt OBB tab: the Grounding DINO box seeds a MobileSAM mask, and
+        # OpenCV fits the mask's minimum-area rotated rectangle.  Kept apart
+        # from the plain Grounding DINO tab so the axis-aligned path is
+        # untouched and the extra steps are explicit.
+        self.prompt_obb_tab = QWidget()
+        prompt_obb_layout = QFormLayout(self.prompt_obb_tab)
+        
+        self.prompt_obb_hint = QLabel(
+            "Text prompt → Grounding DINO box → MobileSAM mask → "
+            "minimum-area rotated box."
+        )
+        self.prompt_obb_hint.setStyleSheet("color: #6b7280; font-size: 12px;")
+        self.prompt_obb_hint.setWordWrap(True)
+        prompt_obb_layout.addRow("", self.prompt_obb_hint)
+        
+        self.prompt_obb_prompt = QLineEdit()
+        self.prompt_obb_prompt.setPlaceholderText(
+            "e.g., car, boat, solar panel (comma-separated)"
+        )
+        self.prompt_obb_prompt.textChanged.connect(
+            self._updatePromptObbRunState
+        )
+        prompt_obb_layout.addRow("Prompts:", self.prompt_obb_prompt)
+        
+        self.prompt_obb_use_labels_btn = QPushButton("Use project labels")
+        self.prompt_obb_use_labels_btn.setToolTip(
+            "Fill the prompt box with this project's label list"
+        )
+        self.prompt_obb_use_labels_btn.clicked.connect(
+            self._useProjectLabelsForPromptObb
+        )
+        prompt_obb_layout.addRow("", self.prompt_obb_use_labels_btn)
+        
+        self.prompt_obb_threshold = QDoubleSpinBox()
+        self.prompt_obb_threshold.setRange(0.0, 1.0)
+        self.prompt_obb_threshold.setValue(0.3)
+        self.prompt_obb_threshold.setSingleStep(0.05)
+        self.prompt_obb_threshold.setToolTip(
+            "Grounding DINO score floor: boxes below this are not sent to "
+            "MobileSAM."
+        )
+        prompt_obb_layout.addRow("Confidence:", self.prompt_obb_threshold)
+        
+        # Same semantics as the MobileSAM tab: a mask score floor, not an IoU
+        # threshold.  Masks below it are skipped, which also drops their box.
+        self.prompt_obb_mask_score = QDoubleSpinBox()
+        self.prompt_obb_mask_score.setRange(0.0, 1.0)
+        self.prompt_obb_mask_score.setValue(0.25)
+        self.prompt_obb_mask_score.setSingleStep(0.05)
+        self.prompt_obb_mask_score.setToolTip(
+            "Masks whose confidence is below this value are skipped. "
+            "Lower it to segment weak or ambiguous boxes."
+        )
+        prompt_obb_layout.addRow("Min mask confidence:", self.prompt_obb_mask_score)
+        
+        self.prompt_obb_fallback = QCheckBox(
+            "Keep the Grounding DINO box when no mask is found"
+        )
+        self.prompt_obb_fallback.setChecked(True)
+        self.prompt_obb_fallback.setToolTip(
+            "Unusable masks fall back to the axis-aligned detection instead of "
+            "dropping the object."
+        )
+        prompt_obb_layout.addRow("", self.prompt_obb_fallback)
+        
+        self.prompt_obb_scope = QComboBox()
+        self._addImageScopes(self.prompt_obb_scope, "All project images")
+        if self.gdino_mode == "cloud":
+            # Cloud offloads one image at a time, exactly like the DINO tab.
+            self.prompt_obb_scope.setEnabled(False)
+            self.prompt_obb_scope.setCurrentIndex(0)
+        prompt_obb_layout.addRow("Images:", self.prompt_obb_scope)
+        
+        self.prompt_obb_status = QLabel("")
+        self.prompt_obb_status.setStyleSheet("color: #6b7280; font-size: 12px;")
+        self.prompt_obb_status.setWordWrap(True)
+        prompt_obb_layout.addRow("", self.prompt_obb_status)
+        
+        self.prompt_obb_download_btn = QPushButton("Download MobileSAM model")
+        self.prompt_obb_download_btn.setToolTip(
+            "Fetch the checkpoint into the application models folder"
+        )
+        self.prompt_obb_download_btn.clicked.connect(self.downloadMobileSAM)
+        prompt_obb_layout.addRow("", self.prompt_obb_download_btn)
+        
+        self.prompt_obb_btn = QPushButton("Run Prompt OBB")
+        self.prompt_obb_btn.setEnabled(False)
+        self.prompt_obb_btn.clicked.connect(self._emitPromptObb)
+        prompt_obb_layout.addRow(self.prompt_obb_btn)
+        
+        tabs.addTab(self.prompt_obb_tab, "Prompt OBB")
         
         # YOLO-E tab (open-vocabulary detection + segmentation)
         yoloe_tab = QWidget()
@@ -721,6 +819,9 @@ class AutoAnnotateDialog(QDialog):
         
         self.yolo_model_combo = QComboBox()
         self.yolo_model_combo.setMinimumWidth(240)
+        self.yolo_model_combo.currentIndexChanged.connect(
+            self.refreshYoloStatus
+        )
         model_row_layout.addWidget(self.yolo_model_combo, 1)
         
         self.yolo_browse_btn = QPushButton("Browse…")
@@ -731,11 +832,23 @@ class AutoAnnotateDialog(QDialog):
         self.yolo_load_btn.clicked.connect(self._emitLoadYoloModel)
         model_row_layout.addWidget(self.yolo_load_btn)
         
+        self.yolo_download_btn = QPushButton("Download")
+        self.yolo_download_btn.setToolTip(
+            "Fetch the selected checkpoint into the models folder"
+        )
+        self.yolo_download_btn.clicked.connect(self._emitDownloadYoloModel)
+        model_row_layout.addWidget(self.yolo_download_btn)
+        
         yolo_layout.addRow("Model:", model_row)
         
         self.yolo_task_label = QLabel("Not loaded")
         self.yolo_task_label.setStyleSheet("color: #6b7280; font-size: 12px;")
         yolo_layout.addRow("", self.yolo_task_label)
+        
+        self.yolo_model_status = QLabel("")
+        self.yolo_model_status.setStyleSheet("color: #6b7280; font-size: 12px;")
+        self.yolo_model_status.setWordWrap(True)
+        yolo_layout.addRow("", self.yolo_model_status)
         
         self.yolo_label_boxes = {}
         self.yolo_label_container = QWidget()
@@ -1105,6 +1218,100 @@ class AutoAnnotateDialog(QDialog):
             'mode': self.gdino_mode,
         }))
     
+    # ------------------------------------------------------------------
+    # Prompt OBB (Grounding DINO -> MobileSAM -> min-area rotated box)
+    # ------------------------------------------------------------------
+    def _useProjectLabelsForPromptObb(self):
+        """Fill the Prompt OBB prompt box from the project's label list."""
+        if not self.labels:
+            QMessageBox.information(
+                self, "Prompt OBB", "This project has no labels yet."
+            )
+            return
+        self.prompt_obb_prompt.setText(", ".join(self.labels))
+    
+    def _promptObbPrompts(self) -> List[str]:
+        return [
+            p.strip()
+            for p in self.prompt_obb_prompt.text().split(',')
+            if p.strip()
+        ]
+    
+    def _updatePromptObbRunState(self, *args):
+        """Run is available once a prompt exists and no job is in flight."""
+        self.prompt_obb_btn.setEnabled(
+            bool(self._promptObbPrompts()) and not self._prompt_obb_running
+        )
+    
+    def _emitPromptObb(self):
+        """Collect the Prompt OBB options and ask the window to run them."""
+        prompts = self._promptObbPrompts()
+        if not prompts:
+            QMessageBox.warning(
+                self, "Prompt OBB",
+                "Enter at least one prompt (comma-separated).",
+            )
+            return
+        
+        if not self.sam_model_present():
+            reply = QMessageBox.question(
+                self, "MobileSAM Model Missing",
+                "Prompt OBB needs the MobileSAM checkpoint (about 39 MB).\n"
+                "Download it now?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+            self.downloadMobileSAM.emit()
+            return
+        
+        scope = self.prompt_obb_scope.currentData()
+        if self.gdino_mode == "cloud":
+            # The cloud backend processes one image at a time.
+            scope = YOLO_SCOPE_CURRENT
+        
+        self.runPromptObb.emit(self._payload({
+            'prompts': prompts,
+            'threshold': self.prompt_obb_threshold.value(),
+            'min_mask_score': self.prompt_obb_mask_score.value(),
+            'fallback_box': self.prompt_obb_fallback.isChecked(),
+            'scope': scope,
+            'image_ids': self.selected_images,
+        }))
+    
+    def setPromptObbRunning(self, running: bool):
+        """Disable the Prompt OBB controls while a job is in flight."""
+        self._prompt_obb_running = running
+        for widget in (
+            self.prompt_obb_btn, self.prompt_obb_prompt,
+            self.prompt_obb_use_labels_btn, self.prompt_obb_threshold,
+            self.prompt_obb_mask_score, self.prompt_obb_fallback,
+            self.prompt_obb_scope, self.prompt_obb_download_btn,
+        ):
+            widget.setEnabled(not running)
+        if not running and self.gdino_mode == "cloud":
+            # The cloud backend stays single-image even after a run.
+            self.prompt_obb_scope.setEnabled(False)
+        self._updatePromptObbRunState()
+    
+    def refreshPromptObbStatus(self):
+        """Describe the two models the Prompt OBB pipeline needs."""
+        mode = (
+            "Local (GPU)" if self.gdino_mode == "local"
+            else "Cloud (Hugging Face API)"
+        )
+        status = mobile_sam_status()
+        if status['present']:
+            size_mb = status['size'] / (1024 * 1024)
+            sam = f"MobileSAM ready ({size_mb:.0f} MB)"
+            self.prompt_obb_download_btn.setVisible(False)
+        else:
+            sam = "MobileSAM not downloaded"
+            self.prompt_obb_download_btn.setVisible(True)
+        self.prompt_obb_status.setText(
+            f"Grounding DINO: {mode} · {sam}"
+        )
+    
     def setMobileSamRunning(self, running: bool):
         """Disable the MobileSAM controls while a run is in flight."""
         self.sam_btn.setEnabled(not running)
@@ -1115,15 +1322,62 @@ class AutoAnnotateDialog(QDialog):
     # YOLO tab
     # ------------------------------------------------------------------
     def _refreshYoloModels(self):
-        """Populate the YOLO model dropdown from the models directory."""
+        """Populate the YOLO dropdown with local files and download presets."""
         current = self.yolo_model_combo.currentData()
+        local = list_yolo_models()
+        present = {Path(p).name for p in local}
+
+        self.yolo_model_combo.blockSignals(True)
         self.yolo_model_combo.clear()
-        for path in list_yolo_models():
+        for path in local:
             self.yolo_model_combo.addItem(os.path.basename(path), path)
+        # Offer the built-in presets even before they are downloaded, so the
+        # Download button has something to act on. YOLO-E is served by its own
+        # tab and must not leak into the plain-YOLO picker.
+        for name in YOLO_PRESET_URLS:
+            if name.startswith("yoloe") or name in present:
+                continue
+            self.yolo_model_combo.addItem(
+                f"{name} (download)", str(yolo_model_path(name))
+            )
         if current:
             index = self.yolo_model_combo.findData(current)
             if index >= 0:
                 self.yolo_model_combo.setCurrentIndex(index)
+        self.yolo_model_combo.blockSignals(False)
+        self.refreshYoloStatus()
+
+    def refreshYoloStatus(self):
+        """Describe the selected checkpoint and offer a download when missing."""
+        path = self._currentYoloModelPath()
+        name = Path(path).name if path else ""
+        if not path:
+            self.yolo_model_status.setText("No checkpoint selected")
+            self.yolo_model_status.setStyleSheet(
+                "color: #f59e0b; font-size: 12px;"
+            )
+            self.yolo_download_btn.setVisible(False)
+        elif Path(path).is_file():
+            size_mb = Path(path).stat().st_size / (1024 * 1024)
+            self.yolo_model_status.setText(
+                f"Checkpoint ready ({size_mb:.1f} MB)"
+            )
+            self.yolo_model_status.setStyleSheet(
+                "color: #22c55e; font-size: 12px;"
+            )
+            self.yolo_download_btn.setVisible(False)
+        elif name in YOLO_PRESET_URLS:
+            self.yolo_model_status.setText("Checkpoint not downloaded")
+            self.yolo_model_status.setStyleSheet(
+                "color: #f59e0b; font-size: 12px;"
+            )
+            self.yolo_download_btn.setVisible(True)
+        else:
+            self.yolo_model_status.setText(f"File not found: {path}")
+            self.yolo_model_status.setStyleSheet(
+                "color: #f59e0b; font-size: 12px;"
+            )
+            self.yolo_download_btn.setVisible(False)
     
     def _onYoloBrowse(self):
         """Pick an arbitrary ``.pt`` file and add it to the dropdown."""
@@ -1140,6 +1394,28 @@ class AutoAnnotateDialog(QDialog):
         # A freshly picked model has no loaded weights yet.
         self.yolo_task_label.setText("Not loaded")
         self.yolo_btn.setEnabled(False)
+        self.refreshYoloStatus()
+    
+    def _emitDownloadYoloModel(self):
+        """Ask for the selected preset checkpoint to be downloaded."""
+        path = self._currentYoloModelPath()
+        name = Path(path).name if path else ""
+        if not name:
+            QMessageBox.information(self, "YOLO", "Pick a model file first.")
+            return
+        if Path(path).is_file():
+            QMessageBox.information(
+                self, "YOLO", "This checkpoint is already downloaded."
+            )
+            return
+        if name not in YOLO_PRESET_URLS:
+            QMessageBox.information(
+                self, "YOLO",
+                "This checkpoint is not one of the built-in presets.\n"
+                "Download it manually and use Browse…",
+            )
+            return
+        self.downloadYoloModel.emit({'model_path': path})
     
     def _currentYoloModelPath(self) -> str:
         return self.yolo_model_combo.currentData() or ""
@@ -1188,7 +1464,10 @@ class AutoAnnotateDialog(QDialog):
             self.yolo_label_boxes[name] = box
         self.yolo_label_layout.addStretch(1)
         
-        self.yolo_task_label.setText(f"Task: {task} · {len(name_list)} classes")
+        self.yolo_task_label.setText(
+            f"Task: {'Oriented boxes' if task == 'obb' else task} · "
+            f"{len(name_list)} classes"
+        )
         self.yolo_btn.setEnabled(bool(name_list))
         self._updateYoloLabelSummary()
     
@@ -1230,6 +1509,7 @@ class AutoAnnotateDialog(QDialog):
         self.yolo_btn.setEnabled(not running and bool(self.yolo_label_boxes))
         self.yolo_load_btn.setEnabled(not running)
         self.yolo_browse_btn.setEnabled(not running)
+        self.yolo_download_btn.setEnabled(not running)
         self.yolo_model_combo.setEnabled(not running)
     
     # ------------------------------------------------------------------

@@ -270,6 +270,47 @@ fproxy.setShapeTypeFilter(None)
 check("filter: clearing the shape type restores everything",
       fproxy.rowCount() == 4)
 
+# Duplicate threshold: the minimum instance count is user-adjustable.
+tmodel = ImageGridModel([
+    {"id": 11, "project_id": 1, "filename": "two.jpg"},
+    {"id": 12, "project_id": 1, "filename": "three.jpg"},
+    {"id": 13, "project_id": 1, "filename": "one.jpg"},
+])
+tmodel.setAnnotationData(annotations={
+    11: [{"label": "box", "shape_type": "rectangle"}] * 2,
+    12: [{"label": "box", "shape_type": "rectangle"}] * 3
+        + [{"label": "person", "shape_type": "point"}] * 3,
+    13: [{"label": "box", "shape_type": "rectangle"}],
+})
+tproxy = ImageFilterProxyModel()
+tproxy.setSourceModel(tmodel)
+check("duplicate threshold defaults to two",
+      tproxy.duplicateThreshold() == 2)
+tproxy.setAnnotationFilter("duplicate")
+check("threshold 2 keeps two- and three-instance images",
+      tproxy.rowCount() == 2, tproxy.rowCount())
+tproxy.setDuplicateThreshold(3)
+check("threshold 3 keeps only three-instance images",
+      tproxy.rowCount() == 1, tproxy.rowCount())
+tproxy.setDuplicateThreshold(1)
+check("threshold clamps to a minimum of two",
+      tproxy.duplicateThreshold() == 2 and tproxy.rowCount() == 2,
+      (tproxy.duplicateThreshold(), tproxy.rowCount()))
+tproxy.setDuplicateThreshold(3)
+tproxy.setLabelFilter("person")
+check("threshold applies to a chosen label",
+      tproxy.rowCount() == 1, tproxy.rowCount())
+tproxy.setLabelFilter("box")
+tproxy.setShapeTypeFilter("point")
+check("threshold applies to label plus shape type",
+      tproxy.rowCount() == 0, tproxy.rowCount())
+check("annotationState honours a raised threshold",
+      tmodel.annotationState(11, 3) == "has"
+      and tmodel.annotationState(12, 3) == "duplicate")
+tproxy.setLabelFilter(None)
+tproxy.setShapeTypeFilter(None)
+tproxy.setDuplicateThreshold(2)
+
 # Widget-level wiring: combos drive the proxy, label combo is populated + gated.
 fw = ImageGridWidget()
 fw.setImages(fimages)
@@ -289,8 +330,27 @@ check("label filter lists project labels",
 fw.annotation_filter.setCurrentIndex(fw.annotation_filter.findData("duplicate"))
 check("duplicate filter enabled label combo", fw.label_filter.isEnabled())
 check("widget duplicate filter matches", fw.proxy_model.rowCount() == 1)
+check("duplicate threshold defaults to two",
+      fw.duplicate_threshold.value() == 2
+      and fw.duplicate_threshold.minimum() == 2,
+      (fw.duplicate_threshold.value(), fw.duplicate_threshold.minimum()))
+check("duplicate threshold enabled for duplicates",
+      fw.duplicate_threshold.isEnabled())
+fw.duplicate_threshold.setValue(3)
+app.processEvents()
+check("raising the threshold hides two-instance images",
+      fw.proxy_model.rowCount() == 0, fw.proxy_model.rowCount())
+check("the proxy receives the new threshold",
+      fw.proxy_model.duplicateThreshold() == 3,
+      fw.proxy_model.duplicateThreshold())
+fw.duplicate_threshold.setValue(2)
+app.processEvents()
+check("lowering the threshold restores matches",
+      fw.proxy_model.rowCount() == 1, fw.proxy_model.rowCount())
 fw.annotation_filter.setCurrentIndex(fw.annotation_filter.findData("none"))
 check("none filter disables label combo", not fw.label_filter.isEnabled())
+check("none filter disables the duplicate threshold",
+      not fw.duplicate_threshold.isEnabled())
 
 # Shape-type combo mirrors the proxy and composes with the label.
 check("shape filter lists the shape types",
@@ -318,17 +378,27 @@ check("a disabled label combo stops filtering",
       fw.proxy_model.rowCount() == 1, fw.proxy_model.rowCount())
 # A shape filter must not follow the user into another project.
 fw.shape_filter.setCurrentIndex(fw.shape_filter.findData("point"))
+fw.duplicate_threshold.setValue(4)
 fw.setImages([{"id": 9, "project_id": 2, "filename": "z.jpg",
                "relative_path": "images/z.jpg", "split": "train"}])
 check("shape filter resets when the project changes",
       fw.shape_filter.currentIndex() == 0, fw.shape_filter.currentIndex())
+check("duplicate threshold resets when the project changes",
+      fw.duplicate_threshold.value() == 2
+      and fw.proxy_model.duplicateThreshold() == 2,
+      (fw.duplicate_threshold.value(),
+       fw.proxy_model.duplicateThreshold()))
 fw.setImages(fimages)
 fw.shape_filter.setCurrentIndex(fw.shape_filter.findData("point"))
+fw.duplicate_threshold.setValue(4)
 fw.setImages(fimages + [{"id": 5, "project_id": 1, "filename": "e.jpg",
                          "relative_path": "images/e.jpg", "split": "train"}])
 check("shape filter survives a same-project refresh",
       fw.shape_filter.currentData() == "point",
       fw.shape_filter.currentData())
+check("duplicate threshold survives a same-project refresh",
+      fw.duplicate_threshold.value() == 4,
+      fw.duplicate_threshold.value())
 # Leave clean defaults for the selection tests below.
 fw.setImages(fimages)
 fw.shape_filter.setCurrentIndex(fw.shape_filter.findData(None))
