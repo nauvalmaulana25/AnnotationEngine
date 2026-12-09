@@ -181,10 +181,6 @@ class AnnotationToolbar(QToolBar):
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.addWidget(spacer)
         
-        # Current image info
-        self.image_info_label = QLabel("No image")
-        self.addWidget(self.image_info_label)
-        
         self.addSeparator()
         
         # Welcome / Project screen action
@@ -273,7 +269,3 @@ class AnnotationToolbar(QToolBar):
     def setDeleteEnabled(self, enabled: bool):
         """Enable or disable the Delete action."""
         self.delete_action.setEnabled(enabled and self.project_loaded)
-    
-    def setImageInfo(self, text: str):
-        """Set current image info label."""
-        self.image_info_label.setText(text)

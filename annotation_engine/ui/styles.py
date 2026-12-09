@@ -244,8 +244,15 @@ LabelListWidget {{ background-color: {bg_primary}; border: 1px solid {border_col
 LabelListWidget::item {{ padding: 8px 12px; border-radius: 4px; }}
 LabelListWidget::item:selected {{ background-color: {primary}; color: white; }}
 
-ZoomWidget {{ background-color: {bg_secondary}; border: 1px solid {border_color}; border-radius: 6px; padding: 4px 8px; }}
-ZoomWidget QComboBox {{ min-width: 80px; padding: 4px 8px; }}
+ZoomWidget {{ background: transparent; border: none; }}
+ZoomWidget QPushButton {{
+    background: transparent; border: 1px solid transparent; border-radius: 4px;
+    padding: 0;
+}}
+ZoomWidget QPushButton:hover {{ background-color: {bg_tertiary}; }}
+ZoomWidget QPushButton:pressed {{ background-color: {border_color}; }}
+ZoomWidget QPushButton:disabled {{ background-color: transparent; }}
+ZoomWidget QComboBox {{ min-width: 72px; padding: 2px 6px; min-height: 24px; }}
 """
 
 def get_dark_stylesheet() -> str:

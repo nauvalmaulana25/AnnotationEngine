@@ -271,10 +271,24 @@ class MainWindow(QMainWindow):
         self.canvas_scroll_area.setWidget(self.canvas)
         self.main_splitter.addWidget(self.canvas_scroll_area)
         
-        # Zoom widget (floating over the canvas viewport)
-        self.zoom_widget = ZoomWidget(self.canvas, parent=self.canvas_scroll_area.viewport())
-        self.zoom_widget.move(20, 20)
-        self.zoom_widget.raise_()
+        # Zoom controls get their own toolbar so they stay pinned to the right
+        # end of the top bar.  A single toolbar would push them into the
+        # overflow menu on narrow windows, because QToolBar sheds its trailing
+        # items regardless of action priority.
+        self.zoom_widget = ZoomWidget(self.canvas)
+        self.zoom_toolbar = QToolBar("Zoom", self)
+        self.zoom_toolbar.setObjectName("zoom_toolbar")
+        self.zoom_toolbar.setMovable(False)
+        self.zoom_toolbar.setFloatable(False)
+        zoom_holder = QWidget()
+        zoom_layout = QHBoxLayout(zoom_holder)
+        zoom_layout.setContentsMargins(0, 0, 0, 0)
+        zoom_layout.addStretch(1)
+        zoom_layout.addWidget(self.zoom_widget)
+        self.zoom_toolbar.addWidget(zoom_holder)
+        self.addToolBar(Qt.TopToolBarArea, self.zoom_toolbar)
+        # Nothing to zoom until a project is open.
+        self.zoom_widget.setEnabled(False)
         
         # Status bar
         self.status_bar = AnnotationStatusBar(self)
@@ -591,7 +605,20 @@ class MainWindow(QMainWindow):
         self.showWelcomeDialog()
 
     def showWelcomeDialog(self):
-        """Show welcome dialog to create/open project."""
+        """Show welcome dialog to create/open project.
+
+        The dialog is modal but does not hide its parent, so returning here
+        from an open project used to leave the editor — toolbar, image grid,
+        canvas and labels panel — painted around the welcome screen. Hide the
+        window for the duration instead, which is what the startup path looks
+        like already (``main.py`` shows the window only after this returns).
+        """
+        # False on startup: the window has not been shown yet, so there is
+        # nothing to hide and ``main.py`` owns the first show().
+        restore = self.isVisible()
+        if restore:
+            self.hide()
+
         welcome = WelcomeWindow(self)
         if welcome.exec() != QDialog.Accepted:
             # If user explicitly requested quit or if no project is loaded on startup, exit
@@ -600,17 +627,29 @@ class MainWindow(QMainWindow):
                 if app:
                     app.quit()
                 self.close()
+            elif restore:
+                self._restoreEditorWindow()
             return
-        
+
         project_id = welcome.getSelectedProjectId()
         if project_id:
+            # Load before showing again so the window never flashes the
+            # project the user just left behind.
             self.loadProject(project_id)
+            if restore:
+                self._restoreEditorWindow()
         else:
             if not self.current_project_id:
                 app = QApplication.instance()
                 if app:
                     app.quit()
                 self.close()
+
+    def _restoreEditorWindow(self):
+        """Bring the editor back after the welcome screen closes."""
+        self.show()
+        self.raise_()
+        self.activateWindow()
     
     # Project management
     def newProject(self):
@@ -677,6 +716,7 @@ class MainWindow(QMainWindow):
         
         # Update UI
         self.toolbar.setProjectLoaded(True)
+        self.zoom_widget.setEnabled(True)
         self.status_bar.setProject(project)
         
         self.projectLoaded.emit(project_id)
@@ -794,6 +834,7 @@ class MainWindow(QMainWindow):
             self._suspend_label_persistence = False
         self.canvas.setLabelColors({})
         self.toolbar.setProjectLoaded(False)
+        self.zoom_widget.setEnabled(False)
         self.status_bar.clearProject()
         self.empty_project_banner.setVisible(False)
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
@@ -1366,7 +1407,19 @@ class MainWindow(QMainWindow):
         return not selected
 
     def navigateImage(self, step: int):
-        """Open the previous/next image in the grid's visible order."""
+        """Open the previous/next image in the grid's visible order.
+
+        Three states matter, and they are easy to conflate:
+
+        * nothing open yet -> step opens the first (or last) visible image;
+        * the open image is visible -> step moves through the visible set;
+        * the open image is *hidden* by a filter (e.g. "Has labels" while an
+          unlabelled image is open) -> step must continue from that image's
+          place in the full project order and land on the nearest visible
+          image in that direction. Without this, both arrows fell through to
+          the "nothing open" branch, so Right jumped to the first image while
+          Left jumped to the last.
+        """
         if not self.current_project_id or not step:
             return
         ids = self.sidebar.visibleImageIds()
@@ -1375,9 +1428,26 @@ class MainWindow(QMainWindow):
 
         if self.current_image_id in ids:
             index = ids.index(self.current_image_id) + step
-        else:
+        elif self.current_image_id is None:
             # Nothing open yet: step opens the first (or last) image.
             index = 0 if step > 0 else len(ids) - 1
+        else:
+            # The open image exists but the active filter hides it. Walk the
+            # unfiltered project order from its position until a visible image
+            # turns up, mirroring the clamping of the in-set case.
+            order = [image['id'] for image in self._project_images]
+            if self.current_image_id not in order:
+                index = 0 if step > 0 else len(ids) - 1
+            else:
+                visible = set(ids)
+                position = order.index(self.current_image_id)
+                while True:
+                    position += step
+                    if not 0 <= position < len(order):
+                        return
+                    if order[position] in visible:
+                        break
+                index = ids.index(order[position])
 
         if not 0 <= index < len(ids):
             return

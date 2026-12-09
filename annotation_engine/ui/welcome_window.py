@@ -7,8 +7,7 @@ from typing import Optional, List
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QListWidget, QListWidgetItem, QFileDialog, QMessageBox,
-    QFrame, QSpacerItem, QSizePolicy, QWidget
+    QFileDialog, QMessageBox, QFrame, QScrollArea, QSizePolicy, QWidget
 )
 from PySide6.QtCore import Qt, Signal, Slot, QSize
 from PySide6.QtGui import QIcon, QFont, QPixmap
@@ -27,6 +26,84 @@ PROJECT_ROOT = Path(__file__).parent.parent.parent
 # Asset paths
 ASSETS_DIR = PROJECT_ROOT / "annotation_engine" / "resources" / "assets"
 
+# Recent-project row styling.  Rows live in a plain QVBoxLayout so their height
+# follows the wrapped text; a fixed height used to clip long paths.
+RECENT_ROW_STYLE = """
+    QFrame#recentRow {
+        background-color: transparent;
+        border-bottom: 1px solid #f3f4f6;
+    }
+    QFrame#recentRow:hover {
+        background-color: #f9fafb;
+    }
+"""
+
+
+class RecentProjectRow(QFrame):
+    """One clickable row in the recent-projects list."""
+
+    def __init__(self, project: dict, on_open, on_delete, parent=None):
+        super().__init__(parent)
+        self.setObjectName("recentRow")
+        self.setStyleSheet(RECENT_ROW_STYLE)
+        self.setMinimumHeight(72)
+        self.setCursor(Qt.PointingHandCursor)
+
+        self.project_id = project['id']
+        self._on_open = on_open
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(18, 12, 18, 12)
+        layout.setSpacing(16)
+
+        info = QWidget()
+        info.setStyleSheet("background: transparent;")
+        info_layout = QVBoxLayout(info)
+        info_layout.setContentsMargins(0, 0, 0, 0)
+        info_layout.setSpacing(4)
+
+        name_label = QLabel(project['name'])
+        name_label.setStyleSheet(
+            "font-weight: 600; color: #111827; font-size: 15px;"
+        )
+        name_label.setWordWrap(True)
+        name_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        info_layout.addWidget(name_label)
+
+        path_label = QLabel(project['base_path'])
+        path_label.setStyleSheet("color: #6b7280; font-size: 13px;")
+        path_label.setWordWrap(True)
+        path_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        info_layout.addWidget(path_label)
+
+        layout.addWidget(info, 1)
+
+        self.delete_btn = QPushButton("Delete")
+        self.delete_btn.setFixedSize(76, 32)
+        self.delete_btn.setCursor(Qt.PointingHandCursor)
+        self.delete_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #fef2f2;
+                color: #dc2626;
+                border: 1px solid #fecaca;
+                border-radius: 6px;
+                font-size: 12px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: #fee2e2;
+                border-color: #fca5a5;
+            }
+            QPushButton:pressed {
+                background-color: #fecaca;
+            }
+        """)
+        self.delete_btn.clicked.connect(lambda: on_delete(self.project_id))
+        layout.addWidget(self.delete_btn, alignment=Qt.AlignVCenter)
+
+    def mouseDoubleClickEvent(self, event):
+        self._on_open(self.project_id)
+
 
 class WelcomeWindow(QDialog):
     """Welcome window shown on application startup."""
@@ -38,24 +115,41 @@ class WelcomeWindow(QDialog):
         
         self.setWindowTitle(f"Welcome to {APP_NAME}")
         self.setModal(True)
-        self.resize(860, 740)
-        self.setMinimumSize(740, 600)
-        self.setWindowFlags(Qt.Dialog | Qt.WindowTitleHint | Qt.WindowCloseButtonHint)
+        self.resize(1040, 700)
+        self.setWindowFlags(
+            Qt.Dialog | Qt.WindowTitleHint | Qt.WindowCloseButtonHint
+            | Qt.WindowMaximizeButtonHint
+        )
         
         self.selected_project_id: Optional[int] = None
         self.selected_project_path: Optional[str] = None
         self.quit_requested: bool = False
+        # (project_id, row widget) for the rows currently shown.
+        self.recent_rows: List[tuple] = []
         
         self.setupUI()
         self.loadRecentProjects()
+        
+        # Derive the height minimum from the layout.  A fixed minimum shorter
+        # than the content lets QBoxLayout shrink the list below its own floor
+        # and paint the footer row on top of it.
+        self.setMinimumWidth(900)
+        self.setMinimumHeight(self.layout().minimumSize().height())
     
     def setupUI(self):
         # Main layout - generous margins and spacing
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(40, 30, 40, 24)
-        layout.setSpacing(18)
+        layout.setContentsMargins(36, 28, 36, 20)
+        layout.setSpacing(16)
         
-        # ===== LOGO SECTION (own space) =====
+        # ===== TWO COLUMNS: BRAND + ACTIONS | RECENT PROJECTS =====
+        columns = QHBoxLayout()
+        columns.setSpacing(36)
+        
+        left_column = QVBoxLayout()
+        left_column.setSpacing(12)
+        
+        # ----- LOGO SECTION (own space) -----
         self.logo_label = QLabel()
         self.logo_label.setFixedSize(240, 160)
         self.logo_label.setAlignment(Qt.AlignCenter)
@@ -86,34 +180,30 @@ class WelcomeWindow(QDialog):
         logo_layout.setAlignment(Qt.AlignCenter)
         logo_layout.setContentsMargins(0, 5, 0, 5)
         logo_layout.addWidget(self.logo_label, alignment=Qt.AlignCenter)
-        layout.addWidget(logo_container)
+        left_column.addWidget(logo_container)
         
-        # ===== APP NAME SECTION (own space) =====
+        # ----- APP NAME SECTION (own space) -----
         app_name = QLabel(APP_NAME)
         app_name.setAlignment(Qt.AlignCenter)
         app_name.setStyleSheet("font-size: 26px; font-weight: 700; color: #111827;")
-        layout.addWidget(app_name)
+        left_column.addWidget(app_name)
         
-        # ===== VERSION/TAGLINE SECTION (own space) =====
+        # ----- VERSION/TAGLINE SECTION (own space) -----
         version_tagline = QLabel(f"v{APP_VERSION}  •  Hybrid Image Annotation")
         version_tagline.setAlignment(Qt.AlignCenter)
         version_tagline.setStyleSheet("font-size: 13px; color: #6b7280;")
-        layout.addWidget(version_tagline)
+        left_column.addWidget(version_tagline)
         
-        # ===== SEPARATOR =====
+        # ----- SEPARATOR -----
         separator = QFrame()
         separator.setFrameShape(QFrame.HLine)
         separator.setFrameShadow(QFrame.Sunken)
         separator.setStyleSheet("color: #e5e7eb;")
-        layout.addWidget(separator)
+        left_column.addWidget(separator)
         
-        # ===== ACTION BUTTONS SECTION =====
-        actions_layout = QVBoxLayout()
-        actions_layout.setSpacing(12)
-        actions_layout.setContentsMargins(60, 0, 60, 0)
-        
+        # ----- ACTION BUTTONS SECTION -----
         self.create_btn = QPushButton("Create New Project")
-        self.create_btn.setFixedHeight(48)
+        self.create_btn.setFixedHeight(46)
         self.create_btn.setStyleSheet("""
             QPushButton {
                 background-color: #3b82f6;
@@ -127,10 +217,10 @@ class WelcomeWindow(QDialog):
             QPushButton:pressed { background-color: #1d4ed8; }
         """)
         self.create_btn.clicked.connect(self.createNewProject)
-        actions_layout.addWidget(self.create_btn)
+        left_column.addWidget(self.create_btn)
         
         self.open_btn = QPushButton("Open Existing Project")
-        self.open_btn.setFixedHeight(48)
+        self.open_btn.setFixedHeight(46)
         self.open_btn.setStyleSheet("""
             QPushButton {
                 background-color: #f3f4f6;
@@ -144,10 +234,10 @@ class WelcomeWindow(QDialog):
             QPushButton:pressed { background-color: #d1d5db; }
         """)
         self.open_btn.clicked.connect(self.openExistingProject)
-        actions_layout.addWidget(self.open_btn)
+        left_column.addWidget(self.open_btn)
         
         self.ssh_btn = QPushButton("Connect via SSH")
-        self.ssh_btn.setFixedHeight(48)
+        self.ssh_btn.setFixedHeight(46)
         self.ssh_btn.setStyleSheet("""
             QPushButton {
                 background-color: #f3f4f6;
@@ -161,46 +251,68 @@ class WelcomeWindow(QDialog):
             QPushButton:pressed { background-color: #d1d5db; }
         """)
         self.ssh_btn.clicked.connect(self.connectSSH)
-        actions_layout.addWidget(self.ssh_btn)
+        left_column.addWidget(self.ssh_btn)
         
-        layout.addLayout(actions_layout)
+        # Keep the brand block vertically centred next to the list.
+        left_column.addStretch(1)
         
-        # ===== SEPARATOR =====
-        separator2 = QFrame()
-        separator2.setFrameShape(QFrame.HLine)
-        separator2.setFrameShadow(QFrame.Sunken)
-        separator2.setStyleSheet("color: #e5e7eb;")
-        layout.addWidget(separator2)
+        left_panel = QWidget()
+        left_panel.setLayout(left_column)
+        left_panel.setFixedWidth(400)
+        columns.addWidget(left_panel)
         
-        # ===== RECENT PROJECTS SECTION =====
+        # ----- RECENT PROJECTS SECTION -----
+        right_column = QVBoxLayout()
+        right_column.setSpacing(10)
+        
         recent_label = QLabel("Recent Projects")
         recent_label.setStyleSheet("font-size: 15px; font-weight: 600; color: #374151;")
-        layout.addWidget(recent_label)
+        right_column.addWidget(recent_label)
         
-        self.recent_list = QListWidget()
-        self.recent_list.setAlternatingRowColors(False)
-        self.recent_list.setMinimumHeight(240)
-        self.recent_list.setStyleSheet("""
-            QListWidget {
+        # A scroll area rather than a QListWidget: the rows are ordinary
+        # widgets laid out by a QVBoxLayout, so a wrapped path grows its row
+        # instead of being clipped by a fixed item size hint.
+        self.recent_scroll = QScrollArea()
+        self.recent_scroll.setWidgetResizable(True)
+        self.recent_scroll.setFrameShape(QFrame.NoFrame)
+        self.recent_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.recent_scroll.setStyleSheet("""
+            QScrollArea {
                 border: 1px solid #e5e7eb;
                 border-radius: 10px;
                 background-color: white;
             }
-            QListWidget::item {
-                border-bottom: 1px solid #f3f4f6;
-                padding: 0px;
-            }
-            QListWidget::item:hover {
-                background-color: #f9fafb;
-            }
-            QListWidget::item:selected {
-                background-color: #eff6ff;
+            QScrollArea > QWidget > QWidget {
+                background-color: white;
             }
         """)
-        self.recent_list.itemDoubleClicked.connect(self.onRecentItemDoubleClicked)
-        layout.addWidget(self.recent_list, 1)  # Stretch
         
-        # ===== BOTTOM ACTIONS =====
+        self.recent_container = QWidget()
+        self.recent_container.setObjectName("recentContainer")
+        self.recent_container.setStyleSheet(
+            "QWidget#recentContainer { background-color: white; }"
+        )
+        self.recent_layout = QVBoxLayout(self.recent_container)
+        self.recent_layout.setContentsMargins(0, 0, 0, 0)
+        self.recent_layout.setSpacing(0)
+        self.recent_layout.addStretch(1)
+        self.recent_scroll.setWidget(self.recent_container)
+        right_column.addWidget(self.recent_scroll, 1)  # Stretch
+        
+        right_panel = QWidget()
+        right_panel.setLayout(right_column)
+        right_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        columns.addWidget(right_panel, 1)
+        
+        layout.addLayout(columns, 1)
+        
+        # ===== FOOTER (own section, below both columns) =====
+        footer_separator = QFrame()
+        footer_separator.setFrameShape(QFrame.HLine)
+        footer_separator.setFrameShadow(QFrame.Sunken)
+        footer_separator.setStyleSheet("color: #e5e7eb;")
+        layout.addWidget(footer_separator)
+        
         bottom_layout = QHBoxLayout()
         
         has_active_project = bool(self.parent() and getattr(self.parent(), 'current_project_id', None))
@@ -263,84 +375,52 @@ class WelcomeWindow(QDialog):
         add_recent_project(pid)
         self.accept()
 
+    def _clearRecentRows(self):
+        """Remove every row widget, leaving only the trailing stretch."""
+        for _, row in self.recent_rows:
+            self.recent_layout.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
+        self.recent_rows = []
+        
+        # Also drop the empty-state placeholder, if any.
+        while self.recent_layout.count() > 1:
+            item = self.recent_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+    
     def loadRecentProjects(self):
         """Load recent projects from settings."""
-        recent_ids = get_recent_projects()
-        self.recent_list.clear()
+        self._clearRecentRows()
         
+        recent_ids = get_recent_projects()
         found_any = False
+        
         if recent_ids:
             for pid in recent_ids[:10]:
                 project = get_project(pid)
-                if project:
-                    found_any = True
-                    item = QListWidgetItem()
-                    item.setData(Qt.UserRole, pid)
-                    
-                    widget = QWidget()
-                    widget.setStyleSheet("background: transparent;")
-                    widget_layout = QHBoxLayout(widget)
-                    widget_layout.setContentsMargins(18, 12, 18, 12)
-                    widget_layout.setSpacing(16)
-                    
-                    # Left side - project info
-                    info_widget = QWidget()
-                    info_widget.setStyleSheet("background: transparent;")
-                    info_layout = QVBoxLayout(info_widget)
-                    info_layout.setContentsMargins(0, 0, 0, 0)
-                    info_layout.setSpacing(4)
-                    info_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-                    
-                    name_label = QLabel(project['name'])
-                    name_label.setStyleSheet("font-weight: 600; color: #111827; font-size: 15px;")
-                    name_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-                    info_layout.addWidget(name_label)
-                    
-                    path_label = QLabel(project['base_path'])
-                    path_label.setStyleSheet("color: #6b7280; font-size: 13px;")
-                    path_label.setWordWrap(True)
-                    path_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-                    info_layout.addWidget(path_label)
-                    
-                    widget_layout.addWidget(info_widget, 1)
-                    
-                    # Right side - delete button (vertically centered)
-                    delete_btn = QPushButton("Delete")
-                    delete_btn.setFixedSize(76, 32)
-                    delete_btn.setCursor(Qt.PointingHandCursor)
-                    delete_btn.setStyleSheet("""
-                        QPushButton {
-                            background-color: #fef2f2;
-                            color: #dc2626;
-                            border: 1px solid #fecaca;
-                            border-radius: 6px;
-                            font-size: 12px;
-                            font-weight: 500;
-                        }
-                        QPushButton:hover {
-                            background-color: #fee2e2;
-                            border-color: #fca5a5;
-                        }
-                        QPushButton:pressed {
-                            background-color: #fecaca;
-                        }
-                    """)
-                    delete_btn.clicked.connect(lambda checked, p=pid: self.deleteProject(p))
-                    widget_layout.addWidget(delete_btn, alignment=Qt.AlignVCenter)
-                    
-                    # Allow double-clicking on the item row to open project
-                    widget.mouseDoubleClickEvent = lambda event, p=pid: self.openProject(p)
-                    
-                    item.setSizeHint(QSize(0, 92))
-                    self.recent_list.addItem(item)
-                    self.recent_list.setItemWidget(item, widget)
-
+                if not project:
+                    continue
+                found_any = True
+                row = RecentProjectRow(
+                    project, self.openProject, self.deleteProject
+                )
+                # Insert before the trailing stretch.
+                self.recent_layout.insertWidget(
+                    self.recent_layout.count() - 1, row
+                )
+                self.recent_rows.append((pid, row))
+        
         if not found_any:
-            item = QListWidgetItem("No recent projects")
-            item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
-            item.setForeground(Qt.gray)
-            item.setSizeHint(QSize(0, 50))
-            self.recent_list.addItem(item)
+            placeholder = QLabel("No recent projects")
+            placeholder.setStyleSheet("color: gray; padding: 12px 18px;")
+            self.recent_layout.insertWidget(0, placeholder)
+    
+    def recentProjectCount(self) -> int:
+        """Number of project rows currently displayed."""
+        return len(self.recent_rows)
     
     @Slot()
     def createNewProject(self):
@@ -383,13 +463,6 @@ class WelcomeWindow(QDialog):
         dialog = SSHImportDialog(self)
         if dialog.exec() and dialog.project_id:
             self.openProject(dialog.project_id)
-    
-    @Slot(QListWidgetItem)
-    def onRecentItemDoubleClicked(self, item: QListWidgetItem):
-        """Handle double-click on recent project."""
-        pid = item.data(Qt.UserRole)
-        if pid:
-            self.openProject(pid)
     
     @Slot()
     def openSettings(self):

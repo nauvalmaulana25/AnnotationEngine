@@ -187,6 +187,56 @@ check("navigation clamps inside the filtered set",
 window.sidebar.image_grid.search_input.setText("")
 app.processEvents()
 
+# --------------------------------------- navigation from a hidden image
+# Regression: when the open image is hidden by the annotation filter, both
+# arrows used to fall into the "nothing open" branch, so Right jumped to the
+# first visible image while Left jumped to the last. Step must instead
+# continue from the hidden image's place in the full project order.
+for labelled_id in (image_ids[1], image_ids[3]):
+    dbm.save_annotation(labelled_id, {"shapes": [
+        {"label": "box", "points": [[1, 1], [5, 5]], "shape_type": "rectangle"},
+    ]})
+window.refreshImageGrid()
+app.processEvents()
+grid = window.sidebar.image_grid
+grid.annotation_filter.blockSignals(True)
+grid.annotation_filter.setCurrentIndex(grid.annotation_filter.findData("has"))
+grid.annotation_filter.blockSignals(False)
+grid.filterImages()
+app.processEvents()
+visible = window.sidebar.visibleImageIds()
+check("has-labels filter keeps only labelled images",
+      visible == [image_ids[1], image_ids[3]], visible)
+
+window.loadImage(image_ids[0])          # hidden: no labels
+app.processEvents()
+press(window.canvas, Qt.Key.Key_Right)
+check("Right from a hidden first image opens the next labelled image",
+      window.current_image_id == image_ids[1], window.current_image_id)
+window.loadImage(image_ids[0])
+app.processEvents()
+press(window.canvas, Qt.Key.Key_Left)
+check("Left from a hidden first image clamps in place",
+      window.current_image_id == image_ids[0], window.current_image_id)
+
+window.loadImage(image_ids[2])          # hidden: no labels
+app.processEvents()
+press(window.canvas, Qt.Key.Key_Right)
+check("Right from a hidden middle image opens the next labelled image",
+      window.current_image_id == image_ids[3], window.current_image_id)
+window.loadImage(image_ids[2])
+app.processEvents()
+press(window.canvas, Qt.Key.Key_Left)
+check("Left from a hidden middle image opens the previous labelled image",
+      window.current_image_id == image_ids[1], window.current_image_id)
+
+# Return to the unfiltered view for the rest of the test.
+grid.annotation_filter.blockSignals(True)
+grid.annotation_filter.setCurrentIndex(grid.annotation_filter.findData("all"))
+grid.annotation_filter.blockSignals(False)
+grid.filterImages()
+app.processEvents()
+
 # ------------------------------------------- focus-independent navigation
 # Regression: navigation used to require clicking the canvas first, because
 # the filter lived on the canvas and Qt only sends keys to the focused widget.

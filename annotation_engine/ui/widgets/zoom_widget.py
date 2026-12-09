@@ -1,85 +1,82 @@
 """
 AnnotationEngine Desktop - Zoom Widget
 """
-from PySide6.QtWidgets import QWidget, QHBoxLayout, QPushButton, QComboBox, QLabel
-from PySide6.QtCore import Signal, Slot, Qt
+from PySide6.QtWidgets import QWidget, QHBoxLayout, QPushButton, QComboBox
+from PySide6.QtCore import Signal, Slot, QSize
 from PySide6.QtGui import QIcon
+
+from annotation_engine.config import ICONS_DIR
+
+
+def _icon(name: str) -> QIcon:
+    """Load a zoom icon, or an empty one when the resource is missing."""
+    path = ICONS_DIR / name
+    return QIcon(str(path)) if path.exists() else QIcon()
 
 
 class ZoomWidget(QWidget):
-    """Zoom control widget for canvas."""
-    
+    """Zoom control widget for the annotation toolbar."""
+
     zoomChanged = Signal(float)
-    
+
     def __init__(self, canvas=None, parent=None):
         super().__init__(parent)
-        
+
         self.canvas = canvas
         self._updating = False
         self.setupUI()
-    
+
     def setupUI(self):
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 4, 8, 4)
-        layout.setSpacing(4)
-        
-        # Style
-        self.setStyleSheet("""
-            QWidget {
-                background-color: rgba(255, 255, 255, 0.95);
-                border: 1px solid #e5e7eb;
-                border-radius: 6px;
-            }
-            QPushButton {
-                background: transparent;
-                border: none;
-                padding: 4px 8px;
-                border-radius: 4px;
-            }
-            QPushButton:hover {
-                background-color: #f3f4f6;
-            }
-            QComboBox {
-                border: 1px solid #d1d5db;
-                border-radius: 4px;
-                padding: 2px 8px;
-                min-width: 80px;
-            }
-        """)
-        
-        # Zoom out button
-        self.zoom_out_btn = QPushButton("−")
-        self.zoom_out_btn.setFixedSize(28, 28)
+        # Small right margin so "Fit" does not sit flush against the window edge.
+        layout.setContentsMargins(4, 0, 10, 0)
+        layout.setSpacing(2)
+
+        # Zoom out button (icon only; matches the toolbar's icon actions)
+        self.zoom_out_btn = QPushButton()
+        self.zoom_out_btn.setFixedSize(26, 26)
+        self.zoom_out_btn.setIconSize(QSize(16, 16))
         self.zoom_out_btn.setToolTip("Zoom Out (Ctrl+-)")
+        out_icon = _icon("zoom-out.svg")
+        if out_icon.isNull():
+            self.zoom_out_btn.setText("−")
+        else:
+            self.zoom_out_btn.setIcon(out_icon)
         self.zoom_out_btn.clicked.connect(self.zoomOut)
         layout.addWidget(self.zoom_out_btn)
-        
+
         # Zoom combo box
         self.zoom_combo = QComboBox()
         self.zoom_combo.setEditable(True)
         self.zoom_combo.addItems([
-            "12.5%", "25%", "33%", "50%", "67%", 
+            "12.5%", "25%", "33%", "50%", "67%",
             "75%", "100%", "150%", "200%", "300%", "400%"
         ])
         self.zoom_combo.setCurrentText("100%")
         self.zoom_combo.activated.connect(self.onZoomComboActivated)
         self.zoom_combo.lineEdit().editingFinished.connect(self.onZoomTextEntered)
         layout.addWidget(self.zoom_combo)
-        
-        # Zoom in button
-        self.zoom_in_btn = QPushButton("+")
-        self.zoom_in_btn.setFixedSize(28, 28)
+
+        # Zoom in button (icon only)
+        self.zoom_in_btn = QPushButton()
+        self.zoom_in_btn.setFixedSize(26, 26)
+        self.zoom_in_btn.setIconSize(QSize(16, 16))
         self.zoom_in_btn.setToolTip("Zoom In (Ctrl++)")
+        in_icon = _icon("zoom-in.svg")
+        if in_icon.isNull():
+            self.zoom_in_btn.setText("+")
+        else:
+            self.zoom_in_btn.setIcon(in_icon)
         self.zoom_in_btn.clicked.connect(self.zoomIn)
         layout.addWidget(self.zoom_in_btn)
-        
+
         # Fit button
         self.fit_btn = QPushButton("Fit")
-        self.fit_btn.setFixedSize(44, 28)
+        self.fit_btn.setFixedSize(40, 26)
         self.fit_btn.setToolTip("Fit to Window (Ctrl+0)")
         self.fit_btn.clicked.connect(self.zoomFit)
         layout.addWidget(self.fit_btn)
-    
+
     def setZoom(self, zoom: float):
         """Set the displayed zoom level without re-applying it."""
         self._updating = True
@@ -92,22 +89,22 @@ class ZoomWidget(QWidget):
                 self.zoom_combo.setCurrentText(text)
         finally:
             self._updating = False
-    
+
     def zoomIn(self):
         """Zoom in."""
         if self.canvas:
             self.canvas.zoomIn()
-    
+
     def zoomOut(self):
         """Zoom out."""
         if self.canvas:
             self.canvas.zoomOut()
-    
+
     def zoomFit(self):
         """Fit to window."""
         if self.canvas:
             self.canvas.zoomFit()
-    
+
     @Slot(int)
     def onZoomComboActivated(self, index: int):
         """Apply a zoom level chosen from the dropdown."""
