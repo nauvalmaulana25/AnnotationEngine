@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from annotation_engine.ui.canvas import AnnotationCanvas
+from annotation_engine.ui.theme import set_role
 
 # Image scopes, in the order they appear in the combo.
 CONVERT_SCOPE_CURRENT = "current"
@@ -122,16 +123,14 @@ class ConvertToBBoxDialog(QDialog):
         buttons_row.addWidget(self.none_btn)
         buttons_row.addStretch(1)
         self.label_summary = QLabel("")
-        self.label_summary.setStyleSheet(
-            "color: #6b7280; font-size: 12px;"
-        )
+        set_role(self.label_summary, "muted")
         buttons_row.addWidget(self.label_summary)
         layout.addLayout(buttons_row)
 
         # ---------------------------------------------------------- preview
         self.preview_label = QLabel("")
         self.preview_label.setWordWrap(True)
-        self.preview_label.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.preview_label, "muted")
         layout.addWidget(self.preview_label)
 
         # ---------------------------------------------------------- buttons

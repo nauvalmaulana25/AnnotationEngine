@@ -15,11 +15,11 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import annotation_engine.resources.icons_rc
 
 from PySide6.QtWidgets import QApplication, QDialog
-from PySide6.QtCore import Qt, QSettings
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 
 from annotation_engine.config import APP_NAME, APP_VERSION, LOGS_DIR
-from annotation_engine.ui.styles import get_application_stylesheet
+from annotation_engine.ui.theme import ThemeManager
 from annotation_engine.ui.main_window import MainWindow
 from annotation_engine.ui.welcome_window import WelcomeWindow
 from annotation_engine.core.database import get_database
@@ -60,10 +60,10 @@ def setup_application() -> QApplication:
     app.setOrganizationName(APP_NAME)
     app.setOrganizationDomain("annotationengine.local")
     
-    # Apply stylesheet
-    settings = QSettings()
-    dark_mode = settings.value("theme", "light") == "dark"
-    app.setStyleSheet(get_application_stylesheet(dark_mode))
+    # Apply the stored theme.  ThemeManager owns the application stylesheet and
+    # palette; nothing else may call setStyleSheet on the application or window,
+    # otherwise a theme chosen from the welcome screen would be ignored.
+    ThemeManager.instance().apply(persist=False)
     
     # Set application icon
     icon_path = PROJECT_ROOT / "annotation_engine" / "resources" / "icons" / "app.svg"

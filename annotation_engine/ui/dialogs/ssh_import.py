@@ -22,6 +22,7 @@ from annotation_engine.core.database import add_image, create_remote_project
 from annotation_engine.services.ssh_client import (
     SSHClient, SSHConnectionError, encode_secret,
 )
+from annotation_engine.ui.theme import set_role
 
 
 def _safe_name(name: str) -> str:
@@ -99,7 +100,7 @@ class SSHImportDialog(QDialog):
         layout.addWidget(project_group)
 
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.status_label, "muted")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 

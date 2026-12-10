@@ -5,13 +5,7 @@ from PySide6.QtWidgets import QWidget, QHBoxLayout, QPushButton, QComboBox
 from PySide6.QtCore import Signal, Slot, QSize
 from PySide6.QtGui import QIcon
 
-from annotation_engine.config import ICONS_DIR
-
-
-def _icon(name: str) -> QIcon:
-    """Load a zoom icon, or an empty one when the resource is missing."""
-    path = ICONS_DIR / name
-    return QIcon(str(path)) if path.exists() else QIcon()
+from annotation_engine.ui.icons import themed_icon
 
 
 class ZoomWidget(QWidget):
@@ -37,7 +31,7 @@ class ZoomWidget(QWidget):
         self.zoom_out_btn.setFixedSize(26, 26)
         self.zoom_out_btn.setIconSize(QSize(16, 16))
         self.zoom_out_btn.setToolTip("Zoom Out (Ctrl+-)")
-        out_icon = _icon("zoom-out.svg")
+        out_icon = themed_icon("zoom-out.svg", size=16)
         if out_icon.isNull():
             self.zoom_out_btn.setText("−")
         else:
@@ -62,7 +56,7 @@ class ZoomWidget(QWidget):
         self.zoom_in_btn.setFixedSize(26, 26)
         self.zoom_in_btn.setIconSize(QSize(16, 16))
         self.zoom_in_btn.setToolTip("Zoom In (Ctrl++)")
-        in_icon = _icon("zoom-in.svg")
+        in_icon = themed_icon("zoom-in.svg", size=16)
         if in_icon.isNull():
             self.zoom_in_btn.setText("+")
         else:
@@ -76,6 +70,19 @@ class ZoomWidget(QWidget):
         self.fit_btn.setToolTip("Fit to Window (Ctrl+0)")
         self.fit_btn.clicked.connect(self.zoomFit)
         layout.addWidget(self.fit_btn)
+
+    def refreshIcons(self):
+        """Re-tint the +/- buttons for the current theme."""
+        for button, name, fallback in (
+            (self.zoom_out_btn, "zoom-out.svg", "\u2212"),
+            (self.zoom_in_btn, "zoom-in.svg", "+"),
+        ):
+            icon = themed_icon(name, size=16)
+            if icon.isNull():
+                button.setIcon(QIcon())
+                button.setText(fallback)
+            else:
+                button.setIcon(icon)
 
     def setZoom(self, zoom: float):
         """Set the displayed zoom level without re-applying it."""

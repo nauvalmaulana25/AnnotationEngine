@@ -8,6 +8,8 @@ from PySide6.QtWidgets import (
     QDialogButtonBox, QMessageBox, QWidget
 )
 
+from annotation_engine.ui.theme import set_role
+
 
 class RenameLabelDialog(QDialog):
     """Dialog for renaming a label, optionally across the whole project."""
@@ -43,7 +45,7 @@ class RenameLabelDialog(QDialog):
 
         self.hint_label = QLabel("")
         self.hint_label.setWordWrap(True)
-        self.hint_label.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.hint_label, "muted")
         layout.addWidget(self.hint_label)
 
         self.scope_widget = QWidget()

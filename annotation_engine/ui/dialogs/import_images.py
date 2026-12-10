@@ -14,7 +14,10 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 
 from annotation_engine.config import SUPPORTED_IMAGE_FORMATS
-from annotation_engine.core.database import get_database, get_project, add_image
+from annotation_engine.core.database import (
+    add_image, get_project, get_project_backup, next_available_relative_path,
+)
+from annotation_engine.ui.theme import set_role
 
 
 class ImportImagesDialog(QDialog):
@@ -78,6 +81,28 @@ class ImportImagesDialog(QDialog):
         self.recursive_check = QCheckBox("Include subfolders (for folder import)")
         self.recursive_check.setChecked(True)
         options_layout.addRow(self.recursive_check)
+
+        # Backup: copy the file into <project>/images, or store the bytes in
+        # the database. Seeded from the project so the choice sticks.
+        self.backup_check = QCheckBox(
+            "Copy imported images into the project folder"
+        )
+        try:
+            self.backup_check.setChecked(get_project_backup(self.project_id))
+        except Exception:
+            self.backup_check.setChecked(True)
+        self.backup_check.toggled.connect(self._onBackupToggled)
+        options_layout.addRow(self.backup_check)
+
+        self.backup_hint = QLabel(
+            "Applies to this import only. Images are stored in the database "
+            "and can be written to the folder later with the Backup toggle "
+            "in the toolbar."
+        )
+        self.backup_hint.setWordWrap(True)
+        set_role(self.backup_hint, "muted")
+        self.backup_hint.setVisible(not self.backup_check.isChecked())
+        options_layout.addRow(self.backup_hint)
         
         layout.addWidget(options_group)
         
@@ -154,6 +179,11 @@ class ImportImagesDialog(QDialog):
                 self.preview_list.addItem(f"... and {count - 50} more")
             self.preview_list.addItem(f"Total: {count} images")
     
+    def _onBackupToggled(self, enabled: bool):
+        """Show the storage hint only when backup is off."""
+        if hasattr(self, "backup_hint"):
+            self.backup_hint.setVisible(not enabled)
+
     def doImport(self):
         """Perform the import."""
         if not self.project_id:
@@ -165,7 +195,9 @@ class ImportImagesDialog(QDialog):
         
         base_path = Path(project['base_path'])
         images_dir = base_path / 'images'
-        images_dir.mkdir(parents=True, exist_ok=True)
+        backup = self.backup_check.isChecked()
+        if backup:
+            images_dir.mkdir(parents=True, exist_ok=True)
         
         # Get files to import
         files_to_import = []
@@ -184,41 +216,62 @@ class ImportImagesDialog(QDialog):
         # Import each file
         split = self.split_combo.currentData()  # None when "None" is chosen
         imported = 0
+        failed = 0
+        errors = []
         
         for src_path in files_to_import:
             try:
-                # Copy to project images folder
-                rel_path = src_path.name
-                dst_path = images_dir / rel_path
-                
-                # Handle duplicates
-                counter = 1
-                while dst_path.exists():
-                    stem = src_path.stem
-                    suffix = src_path.suffix
-                    dst_path = images_dir / f"{stem}_{counter}{suffix}"
-                    counter += 1
-                
-                shutil.copy2(src_path, dst_path)
-                
-                # Add to database
-                from PIL import Image
-                with Image.open(dst_path) as img:
-                    width, height = img.size
-                
-                file_size = dst_path.stat().st_size
-                rel_path_str = dst_path.relative_to(base_path).as_posix()
-                
-                add_image(
-                    self.project_id,
-                    dst_path.name,
-                    rel_path_str,
-                    width, height, file_size, split
-                )
+                if backup:
+                    relative = next_available_relative_path(
+                        self.project_id, src_path.name, base_path=base_path
+                    )
+                    dst_path = base_path / relative
+                    dst_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_path, dst_path)
+
+                    from PIL import Image
+                    with Image.open(dst_path) as img:
+                        width, height = img.size
+                    file_size = dst_path.stat().st_size
+
+                    add_image(
+                        self.project_id,
+                        dst_path.name,
+                        relative,
+                        width, height, file_size, split,
+                    )
+                else:
+                    # No copy: store the bytes in the database. The file is
+                    # read once and verified before the row is written, so a
+                    # corrupt source never becomes a broken row.
+                    data = src_path.read_bytes()
+                    from PIL import Image
+                    import io
+                    with Image.open(io.BytesIO(data)) as img:
+                        img.load()
+                        width, height = img.size
+
+                    relative = next_available_relative_path(
+                        self.project_id, src_path.name, base_path=base_path
+                    )
+                    add_image(
+                        self.project_id,
+                        Path(relative).name,
+                        relative,
+                        width, height, len(data), split,
+                        storage='db', data=data,
+                    )
                 
                 imported += 1
             except Exception as e:
-                print(f"Failed to import {src_path}: {e}")
+                failed += 1
+                errors.append(f"{src_path.name}: {e}")
         
-        QMessageBox.information(self, "Import Complete", f"Successfully imported {imported} images.")
+        message = f"Successfully imported {imported} images."
+        if failed:
+            message += f"\n{failed} file(s) could not be imported."
+            message += "\n\n" + "\n".join(errors[:10])
+            if len(errors) > 10:
+                message += f"\n… and {len(errors) - 10} more"
+        QMessageBox.information(self, "Import Complete", message)
         self.accept()

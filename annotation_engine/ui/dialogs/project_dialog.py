@@ -64,12 +64,14 @@ class ProjectDialog(QDialog):
         info_label = QLabel(
             "A project folder will be created with the following structure:\n"
             "  project_name/\n"
-            "    ├── images/     (imported images)\n"
-            "    ├── labels/     (LabelMe JSON annotations)\n"
-            "    └── exports/    (exported datasets)"
+            "    ├── images/     (imported images, when Backup is on)\n"
+            "    ├── labels/     (LabelMe JSON annotations, when Backup is on)\n"
+            "    └── exports/    (exported datasets)\n\n"
+            "With Backup off, images and labels are stored only in the "
+            "database. The toolbar's Backup toggle switches between the two."
         )
         info_label.setWordWrap(True)
-        info_label.setStyleSheet("color: #6b7280; font-size: 12px; padding: 8px; background: #f9fafb; border-radius: 4px;")
+        info_label.setObjectName("infoBlock")
         layout.addWidget(info_label)
         
         # Buttons

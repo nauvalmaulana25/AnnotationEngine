@@ -14,6 +14,9 @@ from annotation_engine.core.database import (
     clean_database, get_setting, set_setting,
 )
 from annotation_engine.utils.encryption import EncryptionManager
+from annotation_engine.ui.theme import (
+    THEME_CHOICES, THEME_SETTING_KEY, ThemeManager, set_role,
+)
 
 
 class SettingsDialog(QDialog):
@@ -40,7 +43,8 @@ class SettingsDialog(QDialog):
         general_layout = QFormLayout(general)
         
         self.theme_combo = QComboBox()
-        self.theme_combo.addItems(["Light", "Dark", "System"])
+        for value, label in THEME_CHOICES:
+            self.theme_combo.addItem(label, value)
         general_layout.addRow("Theme:", self.theme_combo)
         
         self.auto_save = QSpinBox()
@@ -87,33 +91,16 @@ class SettingsDialog(QDialog):
         danger_layout.setSpacing(8)
         
         danger_label = QLabel("⚠️ Danger Zone")
-        danger_label.setStyleSheet("color: #dc2626; font-weight: 600; font-size: 13px;")
+        danger_label.setObjectName("dangerHeading")
         danger_layout.addWidget(danger_label)
         
         clean_desc = QLabel("This will permanently delete ALL projects, their folders, and reset the database to empty state. This action cannot be undone.")
         clean_desc.setWordWrap(True)
-        clean_desc.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(clean_desc, "muted")
         danger_layout.addWidget(clean_desc)
         
         self.clean_db_btn = QPushButton("Clean Database (Reset to Empty)")
-        self.clean_db_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #fef2f2;
-                color: #dc2626;
-                border: 1px solid #fecaca;
-                border-radius: 6px;
-                padding: 10px 16px;
-                font-size: 13px;
-                font-weight: 500;
-            }
-            QPushButton:hover {
-                background-color: #fee2e2;
-                border-color: #fca5a5;
-            }
-            QPushButton:pressed {
-                background-color: #fecaca;
-            }
-        """)
+        self.clean_db_btn.setProperty("danger", True)
         self.clean_db_btn.clicked.connect(self.cleanDatabase)
         danger_layout.addWidget(self.clean_db_btn)
         
@@ -138,9 +125,21 @@ class SettingsDialog(QDialog):
         
         layout.addLayout(buttons)
     
+    def selectedTheme(self) -> str:
+        """The stored theme value ("light" / "dark" / "system")."""
+        value = self.theme_combo.currentData()
+        if value is None:
+            value = self.theme_combo.currentText().strip().lower()
+        return str(value).strip().lower()
+
     def loadSettings(self):
         settings = QSettings()
-        self.theme_combo.setCurrentText(settings.value("theme", "Light"))
+        # setCurrentText is a no-op when no item matches, so a stored "dark"
+        # used to leave the combo on "Light" and the next Save wrote "light"
+        # back. Match on the item's data instead.
+        stored = str(settings.value(THEME_SETTING_KEY, "light")).strip().lower()
+        index = self.theme_combo.findData(stored)
+        self.theme_combo.setCurrentIndex(index if index >= 0 else 0)
         self.auto_save.setValue(settings.value("auto_save", 30, type=int))
         
         # Models directory
@@ -154,7 +153,10 @@ class SettingsDialog(QDialog):
     
     def saveSettings(self):
         settings = QSettings()
-        settings.setValue("theme", self.theme_combo.currentText().lower())
+        # Apply before writing: ThemeManager owns the key, and applying here is
+        # what makes the change take effect from the welcome screen too, where
+        # there is no editor to call applySettings().
+        ThemeManager.instance().apply(self.selectedTheme())
         settings.setValue("auto_save", self.auto_save.value())
         
         # Hugging Face API key (stored encrypted)

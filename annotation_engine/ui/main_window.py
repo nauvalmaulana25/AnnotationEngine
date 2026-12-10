@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QStatusBar, QMenuBar, QMenu, QFileDialog, QMessageBox,
     QVBoxLayout, QHBoxLayout, QLabel, QProgressBar, QDialog, QScrollArea,
     QFrame, QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox,
-    QAbstractItemView, QPushButton
+    QAbstractItemView, QPushButton, QSizePolicy
 )
 from PySide6.QtCore import (
     Qt, QSettings, QSize, Signal, Slot, QThread, QTimer, QObject, QEvent
@@ -30,9 +30,14 @@ from annotation_engine.core.database import (
     update_image, save_annotation, get_annotation, get_setting, set_setting,
     add_recent_project, get_recent_projects, clean_database,
     get_project_labels, save_project_labels, rename_label_in_project,
-    label_in_use, get_project_annotations, get_last_image_id, set_last_image_id
+    label_in_use, get_project_annotations, get_last_image_id, set_last_image_id,
+    get_project_backup,
 )
-from annotation_engine.ui.styles import get_application_stylesheet
+from annotation_engine.core.image_store import (
+    is_db_image, purge_cache, resolve_image_path,
+)
+from annotation_engine.core.backup_sync import apply_backup_mode
+from annotation_engine.ui.theme import ThemeManager
 from annotation_engine.ui.widgets.image_grid import ImageGridWidget
 from annotation_engine.ui.widgets.sidebar import SidebarWidget
 from annotation_engine.ui.widgets.toolbar import AnnotationToolbar
@@ -64,6 +69,7 @@ from annotation_engine.services.keypoint_references import (
     build_reference,
     is_object_shape,
     list_reference_candidates,
+    materialise_reference,
     next_group_id,
     objects_with_keypoints,
     polygon_centroid,
@@ -147,6 +153,8 @@ class MainWindow(QMainWindow):
         self._managed_jobs: dict = {}
         self._sync_job: Optional[str] = None
         self._sync_progress: Optional[ProgressDialog] = None
+        self._backup_job: Optional[str] = None
+        self._backup_progress: Optional[ProgressDialog] = None
         self._auto_annotate_warmed: bool = False
         self._prewarm_thread: Optional[QThread] = None
         self._prewarm_worker = None
@@ -156,7 +164,7 @@ class MainWindow(QMainWindow):
         # rebuilds the label list, into one write.
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
-        self._autosave_timer.setInterval(400)
+        self._autosave_timer.setInterval(self._autosave_interval_ms())
         self._autosave_timer.timeout.connect(self._flushAutosave)
         
         # Services
@@ -174,6 +182,13 @@ class MainWindow(QMainWindow):
         
         # Progress dialog
         self.progress_dialog: Optional[ProgressDialog] = None
+        
+        # ThemeManager is the only owner of the application stylesheet.  Apply
+        # the stored theme before building any widget so the first paint is
+        # already correct, then refresh the hand-painted parts on every change.
+        self._theme = ThemeManager.instance().apply(persist=False)
+        self._theme_manager = ThemeManager.instance()
+        self._theme_manager.themeChanged.connect(self._onThemeChanged)
         
         self.setupUI()
         self.setupConnections()
@@ -201,9 +216,12 @@ class MainWindow(QMainWindow):
         # freshly imported projects. Dismissal is remembered per project.
         self.empty_project_banner = QFrame()
         self.empty_project_banner.setObjectName("empty_project_banner")
-        self.empty_project_banner.setStyleSheet(
-            "QFrame#empty_project_banner {"
-            " background: #eef2ff; border-bottom: 1px solid #c7d2fe; }"
+        # The banner is a hint, not content: cap it at its size hint so the
+        # splitter below it keeps the remaining height.  Without this the
+        # layout split the surplus 50/50 and the banner took 391 px of a 781 px
+        # window.
+        self.empty_project_banner.setSizePolicy(
+            QSizePolicy.Preferred, QSizePolicy.Maximum
         )
         banner_layout = QHBoxLayout(self.empty_project_banner)
         banner_layout.setContentsMargins(12, 6, 12, 6)
@@ -231,9 +249,10 @@ class MainWindow(QMainWindow):
         self.empty_project_banner.setVisible(False)
         main_layout.addWidget(self.empty_project_banner)
 
-        # Main splitter (sidebar | canvas)
+        # Main splitter (sidebar | canvas).  The stretch factor is what keeps
+        # the banner at its size hint instead of sharing the surplus with it.
         self.main_splitter = QSplitter(Qt.Horizontal)
-        main_layout.addWidget(self.main_splitter)
+        main_layout.addWidget(self.main_splitter, 1)
         
         # Left sidebar
         self.sidebar = SidebarWidget(self)
@@ -297,11 +316,6 @@ class MainWindow(QMainWindow):
         # Menu bar
         self.setupMenuBar()
         
-        # Apply stylesheet
-        settings = QSettings()
-        dark_mode = settings.value("theme", "light") == "dark"
-        self.setStyleSheet(get_application_stylesheet(dark_mode))
-        
         # Set window icon
         icon_path = PROJECT_ROOT / "annotation_engine" / "resources" / "icons" / "app.svg"
         if icon_path.exists():
@@ -322,6 +336,7 @@ class MainWindow(QMainWindow):
         self.toolbar.redoRequested.connect(self.redo)
         self.toolbar.deleteRequested.connect(self.deleteSelected)
         self.toolbar.selectImagesToggled.connect(self.setSelectImagesMode)
+        self.toolbar.backupToggled.connect(self.onBackupToggled)
         self.toolbar.welcomeRequested.connect(self.returnToWelcome)
         
         # Sidebar signals
@@ -716,6 +731,7 @@ class MainWindow(QMainWindow):
         
         # Update UI
         self.toolbar.setProjectLoaded(True)
+        self._applyProjectBackupState(project_id)
         self.zoom_widget.setEnabled(True)
         self.status_bar.setProject(project)
         
@@ -818,12 +834,20 @@ class MainWindow(QMainWindow):
                 self.saveAnnotation()
             elif reply == QMessageBox.Cancel:
                 return
-        
+
+        closing_project_id = self.current_project_id
         self.current_project_id = None
         self.current_image_id = None
         self._project_images = []
         self._closeAllSshClients()
         self._stopPrefetcher()
+        # Materialised database images are disposable; drop them so app data
+        # does not grow with every project the user opens.
+        if closing_project_id:
+            try:
+                purge_cache(closing_project_id)
+            except Exception:
+                pass
         self.toolbar.setSshMode(False)
         self.sidebar.clear()
         self.canvas.clear()
@@ -1017,16 +1041,31 @@ class MainWindow(QMainWindow):
     def _onThumbnailFailed(self, image_id: int, error: str):
         logger.info("Thumbnail prefetch failed for image %s: %s", image_id, error)
 
+    def _resolveImagePath(self, image: dict, project: dict) -> str:
+        """Return the path a model or exporter should read for this image.
+
+        Database-backed images have no file in the project, so the resolver
+        materialises one in the scratch cache. Returns an empty string when the
+        bytes are missing, which callers treat as "skip this image".
+        """
+        return resolve_image_path(image, project) or ''
+
     def ensure_local_image(self, image: dict) -> Optional[str]:
         """Return a local path for an image, fetching it from SSH on demand.
 
         Local projects are unchanged: the path is returned as-is. Remote
         projects fetch the file into the local cache the first time it is used.
+        Database-backed images are materialised into the scratch cache.
         """
         project_id = image.get('project_id') or self.current_project_id
         project = get_project(project_id) if project_id else None
         if not project:
             return None
+        if is_db_image(image):
+            path = resolve_image_path(image, project)
+            if path and os.path.exists(path):
+                self._backfillFromFile(image, path)
+            return path
         local_path = os.path.join(project['base_path'], image['relative_path'])
         if os.path.exists(local_path):
             self._backfillFromFile(image, local_path)
@@ -1180,7 +1219,168 @@ class MainWindow(QMainWindow):
             )
         else:
             self.status_bar.showMessage("Select images off", 3000)
-    
+
+    # ------------------------------------------------------------------
+    # Backup toggle (project-wide storage of images and label files)
+    # ------------------------------------------------------------------
+    def onBackupToggled(self, enabled: bool):
+        """Move the project's images to match the new backup mode.
+
+        Turning backup off copies image bytes into the database and then
+        removes the files, so it is confirmed first. The move itself runs on a
+        worker thread behind a progress dialog: a project can hold hundreds of
+        megabytes, and blocking the UI thread would freeze the window.
+        """
+        if not self.current_project_id:
+            return
+
+        # One move at a time: a second run would iterate the same rows while
+        # the first is still flipping them.
+        if self._backup_job is not None:
+            self.toolbar.setBackupEnabled(get_project_backup(self.current_project_id))
+            return
+
+        project = get_project(self.current_project_id)
+        if not project:
+            return
+
+        remote = bool(project.get('remote_host'))
+        if not enabled:
+            image_count = len([
+                img for img in get_project_images(self.current_project_id)
+                if (img.get('storage') or 'file') != 'db'
+            ])
+            labels_dir = Path(project['base_path']) / 'labels'
+            label_count = (
+                len(list(labels_dir.glob('*.json')))
+                if labels_dir.is_dir() else 0
+            )
+            if remote:
+                detail = (
+                    f"{label_count} label file(s) will be removed from the "
+                    "project folder. Images stay on the server."
+                )
+            else:
+                detail = (
+                    f"{image_count} image file(s) and {label_count} label "
+                    "file(s) will be removed from the project folder.\n\n"
+                    "They are moved into the database first, so nothing is "
+                    "lost, and enabling backup again restores them."
+                )
+            reply = QMessageBox.question(
+                self, "Turn off backup?",
+                f"{detail}\n\nContinue?",
+                QMessageBox.Yes | QMessageBox.Cancel,
+                QMessageBox.Cancel,
+            )
+            if reply != QMessageBox.Yes:
+                # Put the toggle back without triggering the handler again.
+                self.toolbar.setBackupEnabled(True)
+                return
+
+        # Persist edits before their label files are rewritten or removed.
+        self._flushAutosave()
+
+        project_id = self.current_project_id
+        self.toolbar.setBackupBusy(True)
+        self.status_bar.showMessage(
+            "Enabling backup…" if enabled else "Disabling backup…", 0
+        )
+
+        # Moving hundreds of megabytes needs visible progress, and it must not
+        # be cancellable halfway: a cancel would leave the project in a mode
+        # the toolbar no longer reflects.
+        self._backup_progress = ProgressDialog(
+            "Updating backup",
+            "Restoring images…" if enabled else "Moving images into the database…",
+            self,
+        )
+        self._backup_progress.cancel_btn.setVisible(False)
+        self._backup_progress.setBusy("Preparing…")
+        self._backup_progress.show()
+
+        def worker(progress_callback=None):
+            return apply_backup_mode(project_id, bool(enabled), progress_callback)
+
+        def on_done(summary):
+            self._backup_job = None
+            self._closeBackupProgress()
+            self.toolbar.setBackupBusy(False)
+            # apply_backup_mode persists the project flag itself, so the
+            # toolbar state, the stored value and the bytes always agree.
+            # Any materialised copy is stale now that the bytes moved.
+            purge_cache(project_id)
+            self._reloadAfterBackupMove(project_id)
+
+            parts = []
+            if summary.moved:
+                parts.append(
+                    f"{summary.moved} image(s) "
+                    + ("restored" if enabled else "moved into the database")
+                )
+            if summary.labels_written:
+                parts.append(f"{summary.labels_written} label file(s) written")
+            if summary.labels_removed:
+                parts.append(f"{summary.labels_removed} label file(s) removed")
+            if summary.reclaimed:
+                parts.append("database compacted")
+            if summary.failed:
+                parts.append(f"{summary.failed} failed")
+            message = ", ".join(parts) or "Nothing to move"
+            self.status_bar.showMessage(
+                ("Backup enabled — " if enabled else "Backup disabled — ")
+                + message,
+                8000,
+            )
+            if summary.errors:
+                preview = "\n".join(summary.errors[:8])
+                if len(summary.errors) > 8:
+                    preview += f"\n… and {len(summary.errors) - 8} more"
+                QMessageBox.warning(
+                    self, "Backup", 
+                    f"{message}\n\nSome items need attention:\n{preview}"
+                )
+
+        def on_error(message: str):
+            self._backup_job = None
+            self._closeBackupProgress()
+            self.toolbar.setBackupBusy(False)
+            self.toolbar.setBackupEnabled(not enabled)
+            self.status_bar.showMessage("Backup change failed", 6000)
+            QMessageBox.critical(
+                self, "Backup Failed",
+                f"The backup change did not complete:\n{message}\n\n"
+                "No images were deleted."
+            )
+
+        self._backup_job = self._runBackgroundJob(
+            'backup_toggle', worker, on_done, on_error,
+            title="Updating backup",
+        )
+
+    def _closeBackupProgress(self):
+        """Dismiss the move's progress window (idempotent)."""
+        if self._backup_progress is not None:
+            self._backup_progress.close()
+            self._backup_progress = None
+
+    def _reloadAfterBackupMove(self, project_id: int):
+        """Refresh whatever the move changed: thumbnails and the open image."""
+        if project_id != self.current_project_id:
+            return
+        self.refreshImageGrid()
+        image_id = self.current_image_id
+        if image_id:
+            # The canvas holds a decoded pixmap, so the open image keeps
+            # working either way; reloading only re-reads the new location.
+            self.current_image_id = None
+            self.loadImage(image_id)
+        self._updateEmptyProjectBanner()
+
+    def _applyProjectBackupState(self, project_id: int):
+        """Seed the toolbar toggle from the project row."""
+        self.toolbar.setBackupEnabled(get_project_backup(project_id))
+
     def loadImage(self, image_id: int):
         """Load image into canvas."""
         if self.current_image_id == image_id:
@@ -1692,7 +1892,13 @@ class MainWindow(QMainWindow):
         LabelMe resolves ``imagePath`` relative to the label file, and label
         files live in ``<project>/labels``, so the sibling images directory is
         reached with ``../images/<name>``.
+
+        A database-backed image has no file in the project, so it is stored by
+        filename alone rather than as a ``../images/...`` path that would not
+        exist.
         """
+        if is_db_image(image):
+            return image.get('filename') or ''
         relative = (image.get('relative_path') or image.get('filename') or '').replace('\\', '/')
         return f"../{relative}" if relative else (image.get('filename') or '')
     
@@ -1707,7 +1913,13 @@ class MainWindow(QMainWindow):
         return Path(project['base_path']) / 'labels' / f"{Path(filename).stem}.json"
     
     def _writeLabelFile(self, image: dict, payload: dict):
-        """Mirror the annotation to a standard LabelMe JSON file."""
+        """Mirror the annotation to a standard LabelMe JSON file.
+
+        Skipped when the project stores labels only in the database; the
+        toolbar's Backup toggle owns that choice.
+        """
+        if self.current_project_id and not get_project_backup(self.current_project_id):
+            return
         label_path = self._labelFilePath(image)
         if label_path is not None:
             write_labelme_json(payload, label_path)
@@ -1717,8 +1929,26 @@ class MainWindow(QMainWindow):
         if not self.current_image_id:
             return
         self.annotations_dirty = True
-        if not self._suspend_autosave:
+        # A zero interval means the user disabled autosave; edits are then only
+        # written on an explicit save, an image switch or on close.
+        if not self._suspend_autosave and self._autosave_interval_ms() > 0:
             self._autosave_timer.start()
+
+    def _autosave_interval_ms(self) -> int:
+        """The configured autosave delay in milliseconds (0 = disabled)."""
+        try:
+            seconds = int(QSettings().value("auto_save", 30, type=int))
+        except (TypeError, ValueError):
+            seconds = 30
+        return max(0, seconds) * 1000
+
+    def _applyAutosaveInterval(self):
+        """Pick up a changed autosave interval from the settings dialog."""
+        if self._autosave_timer is None:
+            return
+        self._autosave_timer.setInterval(self._autosave_interval_ms())
+        if self._autosave_interval_ms() == 0:
+            self._autosave_timer.stop()
     
     def _flushAutosave(self):
         """Persist pending edits now, if any."""
@@ -1980,7 +2210,10 @@ class MainWindow(QMainWindow):
             project = get_project(self.current_project_id)
             if not project:
                 return
-            image_path = os.path.join(project['base_path'], image['relative_path'])
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                skipped += 1
+                continue
 
             annotation = get_annotation(image_id)
             shapes = annotation['data'].get('shapes', []) if annotation else []
@@ -2689,9 +2922,14 @@ class MainWindow(QMainWindow):
             project = get_project(self.current_project_id)
             if not project:
                 return
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                # Bytes are missing (a failed move or a deleted file): skip it
+                # rather than handing a model an empty path.
+                continue
             tasks.append({
                 'image_id': image_id,
-                'image_path': os.path.join(project['base_path'], image['relative_path']),
+                'image_path': image_path,
             })
 
         if not tasks:
@@ -2765,7 +3003,9 @@ class MainWindow(QMainWindow):
                 reference_image_ids = [single] if single is not None else []
             references = [
                 reference for reference in (
-                    build_reference(self.current_project_id, int(image_id))
+                    materialise_reference(
+                        build_reference(self.current_project_id, int(image_id))
+                    )
                     for image_id in reference_image_ids
                 ) if reference
             ]
@@ -2806,11 +3046,14 @@ class MainWindow(QMainWindow):
             project = get_project(self.current_project_id)
             if not project:
                 return
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                # Bytes are missing (a failed move or a deleted file): skip it
+                # rather than handing a model an empty path.
+                continue
             tasks.append({
                 'image_id': image_id,
-                'image_path': os.path.join(
-                    project['base_path'], image['relative_path']
-                ),
+                'image_path': image_path,
             })
         if not tasks:
             return
@@ -2929,7 +3172,9 @@ class MainWindow(QMainWindow):
         # so several references become a few-shot average.
         references = [
             ref for ref in (
-                build_reference(self.current_project_id, image_id)
+                materialise_reference(
+                    build_reference(self.current_project_id, image_id)
+                )
                 for image_id in reference_image_ids
             ) if ref
         ]
@@ -3016,12 +3261,13 @@ class MainWindow(QMainWindow):
             image = get_image(image_id)
             if not image:
                 continue
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                continue
             task = {
                 'image_id': image_id,
                 'filename': image.get('filename') or str(image_id),
-                'image_path': os.path.join(
-                    project['base_path'], image['relative_path']
-                ),
+                'image_path': image_path,
             }
             if localizer == 'existing':
                 annotation = get_annotation(image_id)
@@ -3832,9 +4078,14 @@ class MainWindow(QMainWindow):
             project = get_project(self.current_project_id)
             if not project:
                 return
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                # Bytes are missing (a failed move or a deleted file): skip it
+                # rather than handing a model an empty path.
+                continue
             tasks.append({
                 'image_id': image_id,
-                'image_path': os.path.join(project['base_path'], image['relative_path']),
+                'image_path': image_path,
             })
         if not tasks:
             return
@@ -3990,9 +4241,14 @@ class MainWindow(QMainWindow):
             project = get_project(self.current_project_id)
             if not project:
                 return
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                # Bytes are missing (a failed move or a deleted file): skip it
+                # rather than handing a model an empty path.
+                continue
             tasks.append({
                 'image_id': image_id,
-                'image_path': os.path.join(project['base_path'], image['relative_path']),
+                'image_path': image_path,
             })
         if not tasks:
             return
@@ -4233,6 +4489,9 @@ class MainWindow(QMainWindow):
             self._closeSyncProgress()
             if self.toolbar is not None:
                 self.toolbar.sync_action.setEnabled(True)
+        elif job_type == 'backup_toggle':
+            self._backup_job = None
+            self._closeBackupProgress()
     
     def onJobStarted(self, job_id: str):
         if job_id in self._managed_jobs:
@@ -4241,6 +4500,10 @@ class MainWindow(QMainWindow):
             if self._managed_jobs[job_id].get('job_type') == 'sync':
                 if self._sync_progress is not None:
                     self._sync_progress.setBusy("Connecting to the server…")
+                return
+            if self._managed_jobs[job_id].get('job_type') == 'backup_toggle':
+                if self._backup_progress is not None:
+                    self._backup_progress.setBusy("Preparing…")
                 return
             if self._auto_annotate_dialog is not None:
                 self._auto_annotate_dialog.setProgress(0, "Starting...")
@@ -4254,6 +4517,10 @@ class MainWindow(QMainWindow):
             if self._managed_jobs[job_id].get('job_type') == 'sync':
                 if self._sync_progress is not None:
                     self._sync_progress.setProgress(progress, message)
+                return
+            if self._managed_jobs[job_id].get('job_type') == 'backup_toggle':
+                if self._backup_progress is not None:
+                    self._backup_progress.setProgress(progress, message)
                 return
             if self._auto_annotate_dialog is not None:
                 self._auto_annotate_dialog.setProgress(progress, message)
@@ -4447,9 +4714,30 @@ class MainWindow(QMainWindow):
             self.applySettings()
     
     def applySettings(self):
-        settings = QSettings()
-        dark_mode = settings.value("theme", "light") == "dark"
-        self.setStyleSheet(get_application_stylesheet(dark_mode))
+        """Re-apply the theme and the autosave interval after a settings change.
+
+        The theme is applied at application scope by ThemeManager, which is
+        what makes the change reach parentless dialogs, tooltips and menus as
+        well as this window.
+        """
+        ThemeManager.instance().apply()
+        self._applyAutosaveInterval()
+
+    def _onThemeChanged(self, name: str):
+        """Refresh the parts that paint themselves instead of using QSS.
+
+        Toolbar/sidebar icons are recoloured pixmaps and the image grid draws
+        its own tiles, so neither follows a stylesheet change on its own.
+        """
+        for widget, method in (
+            (self.toolbar, "refreshIcons"),
+            (self.zoom_widget, "refreshIcons"),
+            (self.sidebar, "refreshTheme"),
+            (self.label_list, "refreshIcons"),
+        ):
+            refresh = getattr(widget, method, None)
+            if callable(refresh):
+                refresh()
     
     # View toggles
     def toggleSidebar(self, visible: bool):
@@ -4502,9 +4790,8 @@ class MainWindow(QMainWindow):
         state = settings.value("windowState")
         if state:
             self.restoreState(state)
-        
-        dark_mode = settings.value("theme", "light") == "dark"
-        self.setStyleSheet(get_application_stylesheet(dark_mode))
+
+        self._applyAutosaveInterval()
 
         if self.toolbar is not None:
             self.toolbar.setAutoSegment(

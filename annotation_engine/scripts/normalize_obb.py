@@ -26,6 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from annotation_engine.core.database import (  # noqa: E402
     get_project,
+    get_project_backup,
     get_project_images,
     save_annotation,
     get_annotation,
@@ -82,6 +83,9 @@ def normalize_project(project, *, dry_run=False):
     """Rewrite a project's oriented rectangles; return a summary dict."""
     base = Path(project['base_path'])
     labels_dir = base / 'labels'
+    # When the project stores labels only in the database there is no mirror
+    # file to rewrite; the annotation row is the single source of truth.
+    write_mirrors = get_project_backup(project['id']) and labels_dir.is_dir()
     summary = {'images': 0, 'changed': 0, 'before': [], 'after': []}
 
     for image in get_project_images(project['id']):
@@ -103,15 +107,21 @@ def normalize_project(project, *, dry_run=False):
         if dry_run:
             continue
 
+        relative = (image.get('relative_path') or '').replace(chr(92), '/')
+        image_path = (
+            image.get('filename') or ''
+            if (image.get('storage') or 'file') == 'db'
+            else f"../{relative}"
+        )
         payload = build_labelme_payload(
             shapes=shapes,
-            image_path=f"../{(image.get('relative_path') or '').replace(chr(92), '/')}",
+            image_path=image_path,
             image_width=image.get('width') or 0,
             image_height=image.get('height') or 0,
         )
         save_annotation(image['id'], payload)
         filename = image.get('filename') or ''
-        if filename and labels_dir.is_dir():
+        if write_mirrors and filename:
             write_labelme_json(payload, labels_dir / f"{Path(filename).stem}.json")
 
     return summary

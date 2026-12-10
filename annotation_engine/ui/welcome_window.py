@@ -26,17 +26,9 @@ PROJECT_ROOT = Path(__file__).parent.parent.parent
 # Asset paths
 ASSETS_DIR = PROJECT_ROOT / "annotation_engine" / "resources" / "assets"
 
-# Recent-project row styling.  Rows live in a plain QVBoxLayout so their height
-# follows the wrapped text; a fixed height used to clip long paths.
-RECENT_ROW_STYLE = """
-    QFrame#recentRow {
-        background-color: transparent;
-        border-bottom: 1px solid #f3f4f6;
-    }
-    QFrame#recentRow:hover {
-        background-color: #f9fafb;
-    }
-"""
+# Recent-project row styling lives in the stylesheet (QFrame#recentRow) so the
+# rows follow the active theme; rows stay in a plain QVBoxLayout so their height
+# follows the wrapped text.
 
 
 class RecentProjectRow(QFrame):
@@ -45,7 +37,6 @@ class RecentProjectRow(QFrame):
     def __init__(self, project: dict, on_open, on_delete, parent=None):
         super().__init__(parent)
         self.setObjectName("recentRow")
-        self.setStyleSheet(RECENT_ROW_STYLE)
         self.setMinimumHeight(72)
         self.setCursor(Qt.PointingHandCursor)
 
@@ -63,15 +54,13 @@ class RecentProjectRow(QFrame):
         info_layout.setSpacing(4)
 
         name_label = QLabel(project['name'])
-        name_label.setStyleSheet(
-            "font-weight: 600; color: #111827; font-size: 15px;"
-        )
+        name_label.setObjectName("recentName")
         name_label.setWordWrap(True)
         name_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         info_layout.addWidget(name_label)
 
         path_label = QLabel(project['base_path'])
-        path_label.setStyleSheet("color: #6b7280; font-size: 13px;")
+        path_label.setObjectName("recentPath")
         path_label.setWordWrap(True)
         path_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         info_layout.addWidget(path_label)
@@ -81,23 +70,7 @@ class RecentProjectRow(QFrame):
         self.delete_btn = QPushButton("Delete")
         self.delete_btn.setFixedSize(76, 32)
         self.delete_btn.setCursor(Qt.PointingHandCursor)
-        self.delete_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #fef2f2;
-                color: #dc2626;
-                border: 1px solid #fecaca;
-                border-radius: 6px;
-                font-size: 12px;
-                font-weight: 500;
-            }
-            QPushButton:hover {
-                background-color: #fee2e2;
-                border-color: #fca5a5;
-            }
-            QPushButton:pressed {
-                background-color: #fecaca;
-            }
-        """)
+        self.delete_btn.setProperty("danger", True)
         self.delete_btn.clicked.connect(lambda: on_delete(self.project_id))
         layout.addWidget(self.delete_btn, alignment=Qt.AlignVCenter)
 
@@ -185,71 +158,38 @@ class WelcomeWindow(QDialog):
         # ----- APP NAME SECTION (own space) -----
         app_name = QLabel(APP_NAME)
         app_name.setAlignment(Qt.AlignCenter)
-        app_name.setStyleSheet("font-size: 26px; font-weight: 700; color: #111827;")
+        app_name.setObjectName("welcomeAppName")
         left_column.addWidget(app_name)
         
         # ----- VERSION/TAGLINE SECTION (own space) -----
         version_tagline = QLabel(f"v{APP_VERSION}  •  Hybrid Image Annotation")
         version_tagline.setAlignment(Qt.AlignCenter)
-        version_tagline.setStyleSheet("font-size: 13px; color: #6b7280;")
+        version_tagline.setObjectName("welcomeTagline")
         left_column.addWidget(version_tagline)
         
         # ----- SEPARATOR -----
         separator = QFrame()
-        separator.setFrameShape(QFrame.HLine)
-        separator.setFrameShadow(QFrame.Sunken)
-        separator.setStyleSheet("color: #e5e7eb;")
+        separator.setObjectName("welcomeSeparator")
+        separator.setFixedHeight(1)
         left_column.addWidget(separator)
         
         # ----- ACTION BUTTONS SECTION -----
         self.create_btn = QPushButton("Create New Project")
         self.create_btn.setFixedHeight(46)
-        self.create_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #3b82f6;
-                color: white;
-                border: none;
-                border-radius: 10px;
-                font-size: 16px;
-                font-weight: 600;
-            }
-            QPushButton:hover { background-color: #2563eb; }
-            QPushButton:pressed { background-color: #1d4ed8; }
-        """)
+        self.create_btn.setProperty("primary", True)
+        self.create_btn.setProperty("welcomeAction", True)
         self.create_btn.clicked.connect(self.createNewProject)
         left_column.addWidget(self.create_btn)
         
         self.open_btn = QPushButton("Open Existing Project")
         self.open_btn.setFixedHeight(46)
-        self.open_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #f3f4f6;
-                color: #374151;
-                border: 1px solid #d1d5db;
-                border-radius: 10px;
-                font-size: 16px;
-                font-weight: 500;
-            }
-            QPushButton:hover { background-color: #e5e7eb; border-color: #9ca3af; }
-            QPushButton:pressed { background-color: #d1d5db; }
-        """)
+        self.open_btn.setProperty("welcomeAction", True)
         self.open_btn.clicked.connect(self.openExistingProject)
         left_column.addWidget(self.open_btn)
         
         self.ssh_btn = QPushButton("Connect via SSH")
         self.ssh_btn.setFixedHeight(46)
-        self.ssh_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #f3f4f6;
-                color: #374151;
-                border: 1px solid #d1d5db;
-                border-radius: 10px;
-                font-size: 16px;
-                font-weight: 500;
-            }
-            QPushButton:hover { background-color: #e5e7eb; border-color: #9ca3af; }
-            QPushButton:pressed { background-color: #d1d5db; }
-        """)
+        self.ssh_btn.setProperty("welcomeAction", True)
         self.ssh_btn.clicked.connect(self.connectSSH)
         left_column.addWidget(self.ssh_btn)
         
@@ -266,32 +206,20 @@ class WelcomeWindow(QDialog):
         right_column.setSpacing(10)
         
         recent_label = QLabel("Recent Projects")
-        recent_label.setStyleSheet("font-size: 15px; font-weight: 600; color: #374151;")
+        recent_label.setObjectName("welcomeSectionTitle")
         right_column.addWidget(recent_label)
         
         # A scroll area rather than a QListWidget: the rows are ordinary
         # widgets laid out by a QVBoxLayout, so a wrapped path grows its row
         # instead of being clipped by a fixed item size hint.
         self.recent_scroll = QScrollArea()
+        self.recent_scroll.setObjectName("recentScroll")
         self.recent_scroll.setWidgetResizable(True)
         self.recent_scroll.setFrameShape(QFrame.NoFrame)
         self.recent_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.recent_scroll.setStyleSheet("""
-            QScrollArea {
-                border: 1px solid #e5e7eb;
-                border-radius: 10px;
-                background-color: white;
-            }
-            QScrollArea > QWidget > QWidget {
-                background-color: white;
-            }
-        """)
         
         self.recent_container = QWidget()
         self.recent_container.setObjectName("recentContainer")
-        self.recent_container.setStyleSheet(
-            "QWidget#recentContainer { background-color: white; }"
-        )
         self.recent_layout = QVBoxLayout(self.recent_container)
         self.recent_layout.setContentsMargins(0, 0, 0, 0)
         self.recent_layout.setSpacing(0)
@@ -308,9 +236,8 @@ class WelcomeWindow(QDialog):
         
         # ===== FOOTER (own section, below both columns) =====
         footer_separator = QFrame()
-        footer_separator.setFrameShape(QFrame.HLine)
-        footer_separator.setFrameShadow(QFrame.Sunken)
-        footer_separator.setStyleSheet("color: #e5e7eb;")
+        footer_separator.setObjectName("welcomeSeparator")
+        footer_separator.setFixedHeight(1)
         layout.addWidget(footer_separator)
         
         bottom_layout = QHBoxLayout()
@@ -318,49 +245,18 @@ class WelcomeWindow(QDialog):
         has_active_project = bool(self.parent() and getattr(self.parent(), 'current_project_id', None))
         if has_active_project:
             back_btn = QPushButton("← Back to Current Project")
-            back_btn.setStyleSheet("""
-                QPushButton {
-                    background-color: #f3f4f6;
-                    color: #374151;
-                    border: 1px solid #d1d5db;
-                    border-radius: 8px;
-                    padding: 8px 16px;
-                    font-size: 13px;
-                    font-weight: 500;
-                }
-                QPushButton:hover { background-color: #e5e7eb; border-color: #9ca3af; }
-                QPushButton:pressed { background-color: #d1d5db; }
-            """)
             back_btn.clicked.connect(self.reject)
             bottom_layout.addWidget(back_btn)
         
         bottom_layout.addStretch()
         
         settings_btn = QPushButton("Settings")
-        settings_btn.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                color: #6b7280;
-                border: none;
-                padding: 8px 16px;
-                font-size: 13px;
-            }
-            QPushButton:hover { color: #3b82f6; }
-        """)
+        settings_btn.setProperty("role", "link")
         settings_btn.clicked.connect(self.openSettings)
         bottom_layout.addWidget(settings_btn)
         
         quit_btn = QPushButton("Quit Application" if has_active_project else "Quit")
-        quit_btn.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                color: #ef4444;
-                border: none;
-                padding: 8px 16px;
-                font-size: 13px;
-            }
-            QPushButton:hover { color: #dc2626; }
-        """)
+        quit_btn.setProperty("role", "dangerLink")
         def handleQuit():
             self.quit_requested = True
             self.reject()
@@ -415,7 +311,7 @@ class WelcomeWindow(QDialog):
         
         if not found_any:
             placeholder = QLabel("No recent projects")
-            placeholder.setStyleSheet("color: gray; padding: 12px 18px;")
+            placeholder.setObjectName("welcomeEmptyState")
             self.recent_layout.insertWidget(0, placeholder)
     
     def recentProjectCount(self) -> int:

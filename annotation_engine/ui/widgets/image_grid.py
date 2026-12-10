@@ -21,9 +21,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QStyle
 
-from annotation_engine.config import SUPPORTED_IMAGE_FORMATS, COLORS, ICONS_DIR
+from annotation_engine.config import SUPPORTED_IMAGE_FORMATS, COLORS
 from annotation_engine.core.database import get_project
+from annotation_engine.core.image_store import is_db_image, read_image_bytes
 from annotation_engine.ui.colors import resolve_label_color
+from annotation_engine.ui.icons import themed_icon
+from annotation_engine.ui.theme import Theme, current_theme
 
 
 # Shape-type filter choices, mirroring the Convert-To names in ui/canvas.py.
@@ -178,10 +181,26 @@ class ImageGridModel(QAbstractListModel):
         
         # Generate thumbnail path
         project = get_project(image['project_id']) if 'project_id' in image else None
-        if project:
-            image_path = os.path.join(project['base_path'], image['relative_path'])
-        else:
+        if not project:
             return None
+
+        # Database-backed images decode straight from their blob: no file
+        # exists to load, and materialising one per tile would churn the cache.
+        if is_db_image(image):
+            data = read_image_bytes(image, project)
+            if data:
+                pixmap = QPixmap()
+                if pixmap.loadFromData(data):
+                    thumb = pixmap.scaled(
+                        self.thumbnail_size,
+                        Qt.KeepAspectRatio,
+                        Qt.SmoothTransformation
+                    )
+                    self.thumbnails[image_id] = thumb
+                    return thumb
+            return None
+
+        image_path = os.path.join(project['base_path'], image['relative_path'])
         
         if not os.path.exists(image_path):
             # Never fetch inside paintEvent: a network round-trip per visible
@@ -448,6 +467,11 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self.thumb_size = 180
         self.padding = 8
+        # The delegate paints its own tile, so it cannot rely on the
+        # stylesheet.  It reads tokens from the active theme instead of the
+        # fixed light-mode COLORS table, and MainWindow refreshes it when the
+        # theme changes.
+        self.theme: Theme = current_theme()
     
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex):
         # Get image data
@@ -457,13 +481,14 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
         
         rect = option.rect
         
+        theme = self.theme
         # Background
         if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(rect, QColor(COLORS['primary_100']))
-            painter.setPen(QColor(COLORS['primary_500']))
+            painter.fillRect(rect, QColor(theme.selection_bg))
+            painter.setPen(QColor(theme.primary))
             painter.drawRect(rect.adjusted(0, 0, -1, -1))
         elif option.state & QStyle.StateFlag.State_MouseOver:
-            painter.fillRect(rect, QColor(COLORS['gray_100']))
+            painter.fillRect(rect, QColor(theme.bg_tertiary))
         
         # Thumbnail area
         thumb_rect = QRect(
@@ -482,8 +507,8 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
             painter.drawPixmap(x, y, pixmap)
         else:
             # Placeholder
-            painter.fillRect(thumb_rect, QColor(COLORS['gray_200']))
-            painter.setPen(QColor(COLORS['gray_400']))
+            painter.fillRect(thumb_rect, QColor(theme.bg_tertiary))
+            painter.setPen(QColor(theme.text_muted))
             painter.drawText(thumb_rect, Qt.AlignCenter, "No Preview")
         
         # Filename
@@ -493,13 +518,13 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
             self.thumb_size,
             40
         )
-        painter.setPen(QColor(COLORS['gray_900']))
+        painter.setPen(QColor(theme.text_primary))
         painter.drawText(text_rect, Qt.AlignHCenter | Qt.TextWordWrap, image['filename'])
         
         # Dimensions
         if image.get('width') and image.get('height'):
             dim_text = f"{image['width']}x{image['height']}"
-            painter.setPen(QColor(COLORS['gray_500']))
+            painter.setPen(QColor(theme.text_muted))
             painter.drawText(text_rect.adjusted(0, 20, 0, 0), Qt.AlignHCenter, dim_text)
         
         # Split badge
@@ -523,13 +548,13 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
                 rect.y() + self.padding,
                 28, 20
             )
-            painter.fillRect(index_badge, QColor(COLORS['gray_600']))
-            painter.setPen(Qt.white)
+            painter.fillRect(index_badge, QColor(theme.bg_tertiary))
+            painter.setPen(QColor(theme.text_primary))
             painter.drawText(index_badge, Qt.AlignCenter, str(number))
         
         # Annotation indicator (bottom-right of the thumbnail)
         if image.get('has_annotation'):
-            painter.setPen(QColor(COLORS['primary_500']))
+            painter.setPen(QColor(theme.primary))
             painter.setFont(QFont("Arial", 10, QFont.Bold))
             painter.drawText(
                 QRect(thumb_rect.right() - 20, thumb_rect.bottom() - 20, 20, 20),
@@ -543,7 +568,7 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
                 rect.y() + self.padding + 24,
                 62, 18
             )
-            painter.fillRect(badge_rect, QColor(COLORS['primary_500']))
+            painter.fillRect(badge_rect, QColor(theme.primary))
             painter.setPen(Qt.white)
             painter.setFont(QFont("Arial", 8, QFont.Bold))
             painter.drawText(badge_rect, Qt.AlignCenter, "LAST SEEN")
@@ -565,17 +590,18 @@ class ImageListDelegate(QStyledItemDelegate):
         if not image:
             return
 
+        theme = self.theme
         rect = option.rect
         if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(rect, QColor(COLORS['primary_100']))
-            painter.setPen(QColor(COLORS['primary_500']))
+            painter.fillRect(rect, QColor(theme.selection_bg))
+            painter.setPen(QColor(theme.primary))
             painter.drawRect(rect.adjusted(0, 0, -1, -1))
         elif option.state & QStyle.StateFlag.State_MouseOver:
-            painter.fillRect(rect, QColor(COLORS['gray_100']))
+            painter.fillRect(rect, QColor(theme.bg_tertiary))
 
         number = index.data(Qt.UserRole + 1)
         text = f"{number}. {image['filename']}"
-        painter.setPen(QColor(COLORS['gray_900']))
+        painter.setPen(QColor(theme.text_primary))
         text_rect = QRect(
             rect.x() + self.padding,
             rect.y(),
@@ -591,7 +617,7 @@ class ImageListDelegate(QStyledItemDelegate):
                 rect.y() + 3,
                 72, self.row_height - 6
             )
-            painter.fillRect(badge_rect, QColor(COLORS['primary_500']))
+            painter.fillRect(badge_rect, QColor(theme.primary))
             painter.setPen(Qt.white)
             painter.setFont(QFont("Arial", 8, QFont.Bold))
             painter.drawText(badge_rect, Qt.AlignCenter, "LAST SEEN")
@@ -788,17 +814,17 @@ class ImageGridWidget(QWidget):
         self.grid_btn.setCheckable(True)
         self.grid_btn.setChecked(True)
         self.grid_btn.setToolTip("Grid View")
-        grid_icon = ICONS_DIR / "grid.svg"
-        if grid_icon.exists():
-            self.grid_btn.setIcon(QIcon(str(grid_icon)))
+        grid_icon = themed_icon("grid.svg", size=16)
+        if not grid_icon.isNull():
+            self.grid_btn.setIcon(grid_icon)
         self.grid_btn.clicked.connect(lambda: self.setViewMode("grid"))
         
         self.list_btn = QPushButton()
         self.list_btn.setCheckable(True)
         self.list_btn.setToolTip("List View")
-        list_icon = ICONS_DIR / "list.svg"
-        if list_icon.exists():
-            self.list_btn.setIcon(QIcon(str(list_icon)))
+        list_icon = themed_icon("list.svg", size=16)
+        if not list_icon.isNull():
+            self.list_btn.setIcon(list_icon)
         self.list_btn.clicked.connect(lambda: self.setViewMode("list"))
         
         header_layout.addWidget(QLabel("Images"))
@@ -1031,6 +1057,25 @@ class ImageGridWidget(QWidget):
         self._resetShapeFilter()
         self._resetDuplicateThreshold()
     
+    def refreshTheme(self):
+        """Re-read the theme for the delegates and re-tint the view toggles.
+
+        The tiles are painted by hand, so a stylesheet change does not reach
+        them; the cached overlay pixmaps are cleared so they are rebuilt with
+        the new surface colour.
+        """
+        theme = current_theme()
+        self.grid_delegate.theme = theme
+        self.list_delegate.theme = theme
+        self.model.overlays.clear()
+        grid_icon = themed_icon("grid.svg", size=16)
+        if not grid_icon.isNull():
+            self.grid_btn.setIcon(grid_icon)
+        list_icon = themed_icon("list.svg", size=16)
+        if not list_icon.isNull():
+            self.list_btn.setIcon(list_icon)
+        self.list_view.viewport().update()
+
     def setViewMode(self, mode: str):
         """Set view mode (grid or list)."""
         self.view_mode = mode

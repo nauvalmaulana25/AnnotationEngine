@@ -39,6 +39,7 @@ from annotation_engine.services.keypoint_references import (
     objects_with_keypoints,
     reference_summary,
 )
+from annotation_engine.ui.theme import set_role
 
 # Box sources offered on the MobileSAM tab.
 BOX_SOURCE_EXISTING = "existing"
@@ -345,7 +346,7 @@ class AutoAnnotateDialog(QDialog):
         row.addWidget(self.device_combo)
         
         self.device_detail = QLabel("")
-        self.device_detail.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.device_detail, "muted")
         row.addWidget(self.device_detail)
         row.addStretch(1)
         
@@ -428,12 +429,12 @@ class AutoAnnotateDialog(QDialog):
             self.sam_model_label.setText(
                 f"Model ready ({size_mb:.0f} MB)"
             )
-            self.sam_model_label.setStyleSheet("color: #22c55e;")
+            set_role(self.sam_model_label, "success")
             self.sam_model_path_label.setText(str(status['path']))
             self.sam_download_btn.setVisible(False)
         else:
             self.sam_model_label.setText("Model not downloaded")
-            self.sam_model_label.setStyleSheet("color: #f59e0b;")
+            set_role(self.sam_model_label, "warning")
             self.sam_model_path_label.setText(
                 f"Will be saved to: {status['path']}"
             )
@@ -459,7 +460,7 @@ class AutoAnnotateDialog(QDialog):
             else "Cloud (Hugging Face API)"
         )
         self.gdino_mode_label = QLabel(f"Mode: {mode_text}")
-        self.gdino_mode_label.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.gdino_mode_label, "muted")
         gdino_layout.addRow("", self.gdino_mode_label)
         
         self.gdino_prompt = QLineEdit()
@@ -487,7 +488,7 @@ class AutoAnnotateDialog(QDialog):
             if self.gdino_mode == "cloud"
             else "Local mode (GPU with at least 4 GB VRAM)."
         )
-        self.gdino_device_note.setStyleSheet("color: #9ca3af; font-size: 12px;")
+        set_role(self.gdino_device_note, "muted")
         self.gdino_device_note.setWordWrap(True)
         gdino_layout.addRow("", self.gdino_device_note)
         
@@ -510,7 +511,7 @@ class AutoAnnotateDialog(QDialog):
             "Text prompt → Grounding DINO box → MobileSAM mask → "
             "minimum-area rotated box."
         )
-        self.prompt_obb_hint.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.prompt_obb_hint, "muted")
         self.prompt_obb_hint.setWordWrap(True)
         prompt_obb_layout.addRow("", self.prompt_obb_hint)
         
@@ -573,7 +574,7 @@ class AutoAnnotateDialog(QDialog):
         prompt_obb_layout.addRow("Images:", self.prompt_obb_scope)
         
         self.prompt_obb_status = QLabel("")
-        self.prompt_obb_status.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.prompt_obb_status, "muted")
         self.prompt_obb_status.setWordWrap(True)
         prompt_obb_layout.addRow("", self.prompt_obb_status)
         
@@ -622,7 +623,7 @@ class AutoAnnotateDialog(QDialog):
         yoloe_layout.addRow("Model:", yoloe_model_row)
         
         self.yoloe_model_status = QLabel("")
-        self.yoloe_model_status.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.yoloe_model_status, "muted")
         self.yoloe_model_status.setWordWrap(True)
         yoloe_layout.addRow("", self.yoloe_model_status)
         
@@ -631,7 +632,7 @@ class AutoAnnotateDialog(QDialog):
         encoder_row_layout.setContentsMargins(0, 0, 0, 0)
 
         self.yoloe_encoder_status = QLabel("")
-        self.yoloe_encoder_status.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.yoloe_encoder_status, "muted")
         self.yoloe_encoder_status.setWordWrap(True)
         encoder_row_layout.addWidget(self.yoloe_encoder_status, 1)
 
@@ -701,9 +702,7 @@ class AutoAnnotateDialog(QDialog):
         )
 
         self.yoloe_reference_status = QLabel("")
-        self.yoloe_reference_status.setStyleSheet(
-            "color: #6b7280; font-size: 12px;"
-        )
+        set_role(self.yoloe_reference_status, "muted")
         self.yoloe_reference_status.setWordWrap(True)
         yoloe_layout.addRow("", self.yoloe_reference_status)
 
@@ -795,7 +794,7 @@ class AutoAnnotateDialog(QDialog):
         self.sam_label_scroll.setWidget(self.sam_label_container)
 
         self.sam_label_summary = QLabel("")
-        self.sam_label_summary.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.sam_label_summary, "muted")
 
         sam_layout.addRow("Labels:", self.sam_label_scroll)
         sam_layout.addRow("", self.sam_label_summary)
@@ -831,7 +830,7 @@ class AutoAnnotateDialog(QDialog):
         sam_layout.addRow("Model:", self.sam_model_label)
         
         self.sam_model_path_label = QLabel("")
-        self.sam_model_path_label.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.sam_model_path_label, "muted")
         self.sam_model_path_label.setWordWrap(True)
         sam_layout.addRow("", self.sam_model_path_label)
         
@@ -881,11 +880,11 @@ class AutoAnnotateDialog(QDialog):
         yolo_layout.addRow("Model:", model_row)
         
         self.yolo_task_label = QLabel("Not loaded")
-        self.yolo_task_label.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.yolo_task_label, "muted")
         yolo_layout.addRow("", self.yolo_task_label)
         
         self.yolo_model_status = QLabel("")
-        self.yolo_model_status.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.yolo_model_status, "muted")
         self.yolo_model_status.setWordWrap(True)
         yolo_layout.addRow("", self.yolo_model_status)
         
@@ -902,7 +901,7 @@ class AutoAnnotateDialog(QDialog):
         self.yolo_label_scroll.setWidget(self.yolo_label_container)
         
         self.yolo_label_summary = QLabel("")
-        self.yolo_label_summary.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.yolo_label_summary, "muted")
         
         yolo_layout.addRow("Labels:", self.yolo_label_scroll)
         yolo_layout.addRow("", self.yolo_label_summary)
@@ -947,9 +946,7 @@ class AutoAnnotateDialog(QDialog):
 
         self.keypoint_localizer_hint = QLabel("")
         self.keypoint_localizer_hint.setWordWrap(True)
-        self.keypoint_localizer_hint.setStyleSheet(
-            "color: #6b7280; font-size: 12px;"
-        )
+        set_role(self.keypoint_localizer_hint, "muted")
         keypoints_layout.addRow("", self.keypoint_localizer_hint)
 
         self.keypoint_model_row = QWidget()
@@ -1041,9 +1038,7 @@ class AutoAnnotateDialog(QDialog):
         )
 
         self.keypoint_reference_status = QLabel("")
-        self.keypoint_reference_status.setStyleSheet(
-            "color: #6b7280; font-size: 12px;"
-        )
+        set_role(self.keypoint_reference_status, "muted")
         self.keypoint_reference_status.setWordWrap(True)
         keypoints_layout.addRow("", self.keypoint_reference_status)
 
@@ -1070,9 +1065,7 @@ class AutoAnnotateDialog(QDialog):
 
         self.keypoint_pair_hint = QLabel("")
         self.keypoint_pair_hint.setWordWrap(True)
-        self.keypoint_pair_hint.setStyleSheet(
-            "color: #6b7280; font-size: 12px;"
-        )
+        set_role(self.keypoint_pair_hint, "muted")
         keypoint_pair_layout.addWidget(self.keypoint_pair_hint)
         keypoints_layout.addRow("", self.keypoint_pair_row)
 
@@ -1149,9 +1142,7 @@ class AutoAnnotateDialog(QDialog):
         self.keypoint_status = QLabel(
             "DINOv2 downloads on first use when matching is selected."
         )
-        self.keypoint_status.setStyleSheet(
-            "color: #9ca3af; font-size: 12px;"
-        )
+        set_role(self.keypoint_status, "muted")
         self.keypoint_status.setWordWrap(True)
         keypoints_layout.addRow("", self.keypoint_status)
 
@@ -1395,30 +1386,22 @@ class AutoAnnotateDialog(QDialog):
         name = Path(path).name if path else ""
         if not path:
             self.yolo_model_status.setText("No checkpoint selected")
-            self.yolo_model_status.setStyleSheet(
-                "color: #f59e0b; font-size: 12px;"
-            )
+            set_role(self.yolo_model_status, "warning")
             self.yolo_download_btn.setVisible(False)
         elif Path(path).is_file():
             size_mb = Path(path).stat().st_size / (1024 * 1024)
             self.yolo_model_status.setText(
                 f"Checkpoint ready ({size_mb:.1f} MB)"
             )
-            self.yolo_model_status.setStyleSheet(
-                "color: #22c55e; font-size: 12px;"
-            )
+            set_role(self.yolo_model_status, "success")
             self.yolo_download_btn.setVisible(False)
         elif name in YOLO_PRESET_URLS:
             self.yolo_model_status.setText("Checkpoint not downloaded")
-            self.yolo_model_status.setStyleSheet(
-                "color: #f59e0b; font-size: 12px;"
-            )
+            set_role(self.yolo_model_status, "warning")
             self.yolo_download_btn.setVisible(True)
         else:
             self.yolo_model_status.setText(f"File not found: {path}")
-            self.yolo_model_status.setStyleSheet(
-                "color: #f59e0b; font-size: 12px;"
-            )
+            set_role(self.yolo_model_status, "warning")
             self.yolo_download_btn.setVisible(False)
     
     def _onYoloBrowse(self):
@@ -1480,10 +1463,10 @@ class AutoAnnotateDialog(QDialog):
             self.yolo_task_label.setText(
                 "Classify models are image-level and are not supported yet"
             )
-            self.yolo_task_label.setStyleSheet("color: #f59e0b; font-size: 12px;")
+            set_role(self.yolo_task_label, "warning")
             self.yolo_btn.setEnabled(False)
             return
-        self.yolo_task_label.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.yolo_task_label, "muted")
         
         if isinstance(names, dict):
             name_list = [names[k] for k in sorted(names)]
@@ -1595,9 +1578,7 @@ class AutoAnnotateDialog(QDialog):
         if not path:
             self._yoloe_model_present = False
             self.yoloe_model_status.setText("No YOLO-E checkpoint selected")
-            self.yoloe_model_status.setStyleSheet(
-                "color: #f59e0b; font-size: 12px;"
-            )
+            set_role(self.yoloe_model_status, "warning")
             self.yoloe_download_model_btn.setVisible(False)
         else:
             status = yoloe_model_status(path)
@@ -1607,9 +1588,7 @@ class AutoAnnotateDialog(QDialog):
                 self.yoloe_model_status.setText(
                     f"Checkpoint ready ({size_mb:.1f} MB)"
                 )
-                self.yoloe_model_status.setStyleSheet(
-                    "color: #22c55e; font-size: 12px;"
-                )
+                set_role(self.yoloe_model_status, "success")
                 self.yoloe_download_model_btn.setVisible(False)
             elif name in YOLO_PRESET_URLS:
                 expected = YOLO_PRESET_SIZES.get(name)
@@ -1620,15 +1599,11 @@ class AutoAnnotateDialog(QDialog):
                 self.yoloe_model_status.setText(
                     f"Checkpoint not downloaded{suffix}"
                 )
-                self.yoloe_model_status.setStyleSheet(
-                    "color: #f59e0b; font-size: 12px;"
-                )
+                set_role(self.yoloe_model_status, "warning")
                 self.yoloe_download_model_btn.setVisible(True)
             else:
                 self.yoloe_model_status.setText(f"File not found: {path}")
-                self.yoloe_model_status.setStyleSheet(
-                    "color: #f59e0b; font-size: 12px;"
-                )
+                set_role(self.yoloe_model_status, "warning")
                 self.yoloe_download_model_btn.setVisible(False)
 
         encoder = yoloe_text_encoder_status(self._currentYoloeTextVariant())
@@ -1639,18 +1614,14 @@ class AutoAnnotateDialog(QDialog):
             self.yoloe_encoder_status.setText(
                 f"Ready ({size_mb:.0f} MB) · {Path(encoder['path']).name}"
             )
-            self.yoloe_encoder_status.setStyleSheet(
-                "color: #22c55e; font-size: 12px;"
-            )
+            set_role(self.yoloe_encoder_status, "success")
             self.yoloe_download_encoder_btn.setVisible(False)
         else:
             self.yoloe_encoder_status.setText(
                 f"Not downloaded ({expected_mb:.0f} MB) · "
                 f"{Path(encoder['path']).name}"
             )
-            self.yoloe_encoder_status.setStyleSheet(
-                "color: #f59e0b; font-size: 12px;"
-            )
+            set_role(self.yoloe_encoder_status, "warning")
             self.yoloe_download_encoder_btn.setVisible(True)
 
         self._updateYoloeRunState()

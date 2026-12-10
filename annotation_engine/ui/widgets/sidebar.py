@@ -38,6 +38,10 @@ class SidebarWidget(QWidget):
         
         layout.addWidget(self.image_grid)
     
+    def refreshTheme(self):
+        """Forward a theme change to the grid, which paints its own tiles."""
+        self.image_grid.refreshTheme()
+
     def setImages(self, images: List[Dict]):
         """Set images in grid."""
         self.image_grid.setImages(images)

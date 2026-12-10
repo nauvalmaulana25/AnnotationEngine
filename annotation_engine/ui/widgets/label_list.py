@@ -8,10 +8,12 @@ from PySide6.QtWidgets import (
     QPushButton, QLabel, QLineEdit, QColorDialog, QMenu, QInputDialog
 )
 from PySide6.QtCore import Signal, Slot, Qt, QSize, QSignalBlocker, QPoint, QEvent
-from PySide6.QtGui import QColor, QIcon, QPixmap, QPainter, QBrush
+from PySide6.QtGui import QColor, QPixmap, QPainter, QBrush
 from PySide6.QtWidgets import QGraphicsOpacityEffect
 
-from annotation_engine.config import ANNOTATION_COLORS, ICONS_DIR
+from annotation_engine.config import ANNOTATION_COLORS
+from annotation_engine.ui.icons import themed_icon
+from annotation_engine.ui.theme import current_theme, set_role
 
 
 class LabelItemWidget(QWidget):
@@ -54,13 +56,7 @@ class LabelItemWidget(QWidget):
         # Color indicator
         self.color_btn = QPushButton()
         self.color_btn.setFixedSize(20, 20)
-        self.color_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {color};
-                border: 1px solid #d1d5db;
-                border-radius: 3px;
-            }}
-        """)
+        self._applyColourSwatch(color)
         self.color_btn.clicked.connect(self.onColorClicked)
         layout.addWidget(self.color_btn)
         
@@ -77,7 +73,7 @@ class LabelItemWidget(QWidget):
         
         # Shape count
         self.count_label = QLabel("0")
-        self.count_label.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        set_role(self.count_label, "muted")
         self.count_label.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.count_label)
 
@@ -118,8 +114,7 @@ class LabelItemWidget(QWidget):
             "QPushButton:hover { background-color: rgba(127, 127, 127, 0.18);"
             " border-radius: 4px; }"
         )
-        icon_path = ICONS_DIR / icon_name
-        button.setIcon(QIcon(str(icon_path)) if icon_path.exists() else QIcon())
+        button.setIcon(themed_icon(icon_name, size=16))
         button.setToolTip(tip)
         button.setVisible(False)
         button.clicked.connect(
@@ -145,13 +140,28 @@ class LabelItemWidget(QWidget):
         self.contextMenuRequested.emit(self.label, event.globalPos())
         event.accept()
     
+    def _applyColourSwatch(self, color: str):
+        """Paint the colour chip, keeping its border theme-aware."""
+        border = current_theme().border_strong
+        self.color_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {color};"
+            f" border: 1px solid {border}; border-radius: 3px; }}"
+        )
+
+    def refreshTheme(self):
+        """Re-tint the row icons and the colour chip after a theme change."""
+        self._applyColourSwatch(self.color)
+        self._updateVisibilityIcon()
+        for button, name in (
+            (self.rotate_ccw_btn, "rotate-ccw.svg"),
+            (self.rotate_cw_btn, "rotate-cw.svg"),
+        ):
+            button.setIcon(themed_icon(name, size=16))
+
     def _updateVisibilityIcon(self):
         """Swap the eye icon to match the current visibility."""
         icon_name = "eye.svg" if self.visible else "eye-off.svg"
-        icon_path = ICONS_DIR / icon_name
-        self.visible_cb.setIcon(
-            QIcon(str(icon_path)) if icon_path.exists() else QIcon()
-        )
+        self.visible_cb.setIcon(themed_icon(icon_name, size=16))
         self.visible_cb.setToolTip(
             "Hide label shapes" if self.visible else "Show label shapes"
         )
@@ -167,13 +177,7 @@ class LabelItemWidget(QWidget):
         color = QColorDialog.getColor(QColor(self.color), self, "Choose Label Color")
         if color.isValid():
             self.color = color.name()
-            self.color_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {self.color};
-                    border: 1px solid #d1d5db;
-                    border-radius: 3px;
-                }}
-            """)
+            self._applyColourSwatch(self.color)
             self.colorChanged.emit(self.label, self.color)
     
     def setCount(self, count: int):
@@ -457,6 +461,14 @@ class LabelListWidget(QWidget):
         if widget is not None:
             widget.setCount(count)
     
+    def refreshIcons(self):
+        """Re-tint every label row after the theme changed."""
+        for index in range(self.list_widget.topLevelItemCount()):
+            item = self.list_widget.topLevelItem(index)
+            widget = self.list_widget.itemWidget(item, 0)
+            if widget is not None and hasattr(widget, "refreshTheme"):
+                widget.refreshTheme()
+
     def setLabelVisibility(self, label: str, visible: bool):
         """Reflect an externally applied visibility state in the row UI."""
         if label not in self.labels:

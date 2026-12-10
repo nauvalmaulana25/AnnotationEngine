@@ -94,19 +94,32 @@ def _format_eta(remaining: float) -> str:
     return f"~{int(round(remaining / 60.0))} min remaining"
 
 
-def _create_snapshot(db_path: Path, target: Path) -> int:
+def _create_snapshot(db_path: Path, target: Path, on_step=None) -> int:
     """Copy the live database to ``target`` with SQLite's backup API.
 
     The backup API yields a consistent copy even while the UI keeps writing;
     copying the file directly could capture a half-written page.
+
+    Two details matter. A read transaction pins a stable snapshot, so a write
+    from another connection cannot restart the copy over and over (which used
+    to hang the sync job, and with it the process on exit). ``on_step`` runs
+    between chunks so a cancel is noticed instead of waiting for a large
+    database to finish copying.
     """
-    source = sqlite3.connect(str(db_path))
+    source = sqlite3.connect(str(db_path), timeout=30.0)
     try:
+        source.execute("PRAGMA busy_timeout = 30000")
+        source.execute("BEGIN")
         dest = sqlite3.connect(str(target))
         try:
-            source.backup(dest, pages=256)
+            def progress(_status, remaining, total):
+                if on_step is not None:
+                    on_step(remaining, total)
+
+            source.backup(dest, pages=256, progress=progress, sleep=0.01)
         finally:
             dest.close()
+        source.execute("COMMIT")
     finally:
         source.close()
     return target.stat().st_size
@@ -182,7 +195,18 @@ def sync_project(project: dict, *, client_factory: Callable,
             report(0, "Preparing database snapshot…")
             temp_dir = Path(tempfile.mkdtemp(prefix="ae_sync_"))
             snapshot_path = temp_dir / "annotation_engine.db"
-            snapshot_size = _create_snapshot(Path(db_path), snapshot_path)
+            steps = {"n": 0}
+
+            def snapshot_step(_remaining, _total):
+                # Only every few chunks: this exists to notice a cancel, and
+                # one signal per 256-page chunk would flood the dialog.
+                steps["n"] += 1
+                if steps["n"] % 8 == 0:
+                    report(0, "Preparing database snapshot…")
+
+            snapshot_size = _create_snapshot(
+                Path(db_path), snapshot_path, on_step=snapshot_step
+            )
 
         # Weighted units, not raw bytes: the database snapshot is one file but
         # usually dwarfs every label JSON, so byte weighting would pin the bar

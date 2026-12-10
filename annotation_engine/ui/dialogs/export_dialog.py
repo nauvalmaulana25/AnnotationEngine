@@ -13,6 +13,7 @@ from PySide6.QtCore import Qt, Signal
 
 from annotation_engine.core.database import get_project
 from annotation_engine.services.export_service import ExportService
+from annotation_engine.ui.theme import set_role
 
 
 class ExportDialog(QDialog):
@@ -89,7 +90,7 @@ class ExportDialog(QDialog):
         dist_note = QLabel(
             "Percentage of unassigned images to place in each split."
         )
-        dist_note.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(dist_note, "muted")
         dist_note.setWordWrap(True)
         dist_layout.addRow("", dist_note)
         
@@ -170,7 +171,7 @@ class ExportDialog(QDialog):
             self.output_server.setEnabled(False)
             self.output_server.setVisible(False)
             self.server_path.setVisible(False)
-        server_note.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(server_note, "muted")
         server_note.setWordWrap(True)
         output_layout.addWidget(server_note)
         

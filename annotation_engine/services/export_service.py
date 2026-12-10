@@ -12,6 +12,7 @@ from collections import defaultdict
 from annotation_engine.core.database import (
     get_database, get_project, get_project_images, get_annotation
 )
+from annotation_engine.core.image_store import is_db_image, resolve_image_path
 from annotation_engine.config import EXPORT_FORMATS
 from annotation_engine.utils.file_ops import build_labelme_payload, write_labelme_json
 
@@ -35,6 +36,9 @@ class ExportService:
 
     def _resolveImageSource(self, image: dict) -> Optional[Path]:
         """Return a local path for an image, fetching it on demand if needed."""
+        if is_db_image(image):
+            resolved = resolve_image_path(image, self.project)
+            return Path(resolved) if resolved else None
         local = self.base_path / image['relative_path']
         if local.exists():
             return local

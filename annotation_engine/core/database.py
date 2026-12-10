@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS projects (
     remote_user TEXT,
     remote_dir TEXT,
     remote_secret TEXT,
+    backup_enabled INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -40,6 +41,7 @@ CREATE TABLE IF NOT EXISTS images (
     imported_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     split TEXT DEFAULT 'train',
     has_annotation BOOLEAN DEFAULT 0,
+    storage TEXT NOT NULL DEFAULT 'file',
     UNIQUE(project_id, relative_path)
 );
 
@@ -83,6 +85,13 @@ CREATE TABLE IF NOT EXISTS project_labels (
     PRIMARY KEY (project_id, name)
 );
 
+-- Image bytes for projects whose images are not copied into the folder.
+-- Kept out of the images table so SELECT * FROM images never pulls a blob.
+CREATE TABLE IF NOT EXISTS image_blobs (
+    image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+    data BLOB NOT NULL
+);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_images_project ON images(project_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_project ON jobs(project_id);
@@ -113,21 +122,54 @@ class Database:
             'remote_dir': 'TEXT',
             'remote_secret': 'TEXT',
         }
+        project_columns = {
+            **remote_columns,
+            # 1 keeps the historical behaviour: imports are copied into the
+            # project folder. 0 stores images in image_blobs and skips the
+            # label mirror files. Existing projects keep backing up until the
+            # user flips the toggle.
+            'backup_enabled': 'INTEGER NOT NULL DEFAULT 1',
+        }
+        image_columns = {
+            # 'file' = bytes live at <base>/<relative_path>; 'db' = image_blobs.
+            'storage': "TEXT NOT NULL DEFAULT 'file'",
+        }
         with self.get_connection() as conn:
             existing = {
                 row['name'] for row in conn.execute("PRAGMA table_info(projects)")
             }
-            for column, ddl in remote_columns.items():
+            for column, ddl in project_columns.items():
                 if column not in existing:
                     conn.execute(f"ALTER TABLE projects ADD COLUMN {column} {ddl}")
+
+            existing_images = {
+                row['name'] for row in conn.execute("PRAGMA table_info(images)")
+            }
+            for column, ddl in image_columns.items():
+                if column not in existing_images:
+                    conn.execute(f"ALTER TABLE images ADD COLUMN {column} {ddl}")
             conn.commit()
     
     @contextmanager
     def get_connection(self) -> Generator[sqlite3.Connection, None, None]:
-        """Get database connection with row factory."""
-        conn = sqlite3.connect(self.db_path)
+        """Get database connection with row factory.
+
+        ``busy_timeout`` matters because the UI thread autosaves while
+        background jobs (imports, exports, the backup toggle) write from
+        worker threads; without it a collision raises "database is locked"
+        immediately. WAL keeps those readers and the single writer from
+        blocking each other.
+        """
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 30000")
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.OperationalError:
+            # A read-only or locked database keeps its current journal mode;
+            # that only costs concurrency, not correctness.
+            pass
         try:
             yield conn
         finally:
@@ -254,7 +296,14 @@ def delete_project(project_id: int) -> bool:
             shutil.rmtree(project_path)
     
     cursor = db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
-    return cursor.rowcount > 0
+    deleted = cursor.rowcount > 0
+    if deleted:
+        try:
+            from annotation_engine.core.image_store import purge_cache
+            purge_cache(project_id)
+        except Exception:  # cache cleanup must never fail a delete
+            pass
+    return deleted
 
 def clean_database() -> bool:
     """
@@ -273,6 +322,7 @@ def clean_database() -> bool:
     
     with db.get_connection() as conn:
         # Delete all data from tables
+        conn.execute("DELETE FROM image_blobs")
         conn.execute("DELETE FROM annotations")
         conn.execute("DELETE FROM project_labels")
         conn.execute("DELETE FROM images")
@@ -284,6 +334,12 @@ def clean_database() -> bool:
         
         conn.commit()
     
+    try:
+        from annotation_engine.core.image_store import purge_cache
+        purge_cache()
+    except Exception:  # cache cleanup must never fail a reset
+        pass
+    
     # Clear recent projects
     set_setting('recent_projects', [])
     
@@ -293,16 +349,119 @@ def clean_database() -> bool:
 # Settings CRUD
 def add_image(project_id: int, filename: str, relative_path: str, 
               width: int = None, height: int = None, file_size: int = None,
-              split: str = "train") -> int:
-    """Add image to project."""
+              split: str = "train", storage: str = "file",
+              data: Optional[bytes] = None) -> int:
+    """Add image to project.
+
+    When ``storage`` is ``'db'`` the bytes are written to ``image_blobs`` in
+    the same transaction as the row, so a crash can never leave an image row
+    pointing at bytes that were never stored. ``data`` is required for that
+    mode and ignored otherwise.
+    """
     db = get_database()
     now = datetime.now().isoformat()
-    cursor = db.execute(
-        """INSERT INTO images (project_id, filename, relative_path, width, height, file_size, split, imported_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (project_id, filename, relative_path, width, height, file_size, split, now)
+    storage = 'db' if storage == 'db' else 'file'
+    if storage == 'db' and data is None:
+        raise ValueError("storage='db' requires image data")
+
+    with db.get_connection() as conn:
+        cursor = conn.execute(
+            """INSERT INTO images (project_id, filename, relative_path, width,
+                                   height, file_size, split, imported_at, storage)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (project_id, filename, relative_path, width, height, file_size,
+             split, now, storage)
+        )
+        image_id = cursor.lastrowid
+        if storage == 'db':
+            conn.execute(
+                "INSERT OR REPLACE INTO image_blobs (image_id, data) VALUES (?, ?)",
+                (image_id, sqlite3.Binary(data))
+            )
+        conn.commit()
+    return image_id
+
+
+def next_available_relative_path(
+    project_id: int, filename: str, folder: str = "images",
+    base_path: Optional[Path] = None,
+) -> str:
+    """Return a ``relative_path`` that is free for this project.
+
+    Duplicate detection used to ask the filesystem, which fails when images
+    live only in the database: the second import of ``a.jpg`` would collide
+    with ``UNIQUE(project_id, relative_path)`` and be dropped silently. Ask the
+    database instead, and also avoid a file that happens to exist on disk (a
+    project can mix both storage modes).
+    """
+    db = get_database()
+    stem = Path(filename).stem
+    suffix = Path(filename).suffix
+    candidate = filename
+    counter = 1
+    while True:
+        relative = f"{folder}/{candidate}"
+        taken = db.fetch_one(
+            "SELECT 1 FROM images WHERE project_id = ? AND relative_path = ?",
+            (project_id, relative)
+        )
+        on_disk = base_path is not None and (Path(base_path) / relative).exists()
+        if not taken and not on_disk:
+            return relative
+        candidate = f"{stem}_{counter}{suffix}"
+        counter += 1
+
+
+def get_image_blob(image_id: int) -> Optional[bytes]:
+    """Return the stored bytes for an image, or None when it lives on disk."""
+    db = get_database()
+    row = db.fetch_one(
+        "SELECT data FROM image_blobs WHERE image_id = ?", (image_id,)
     )
-    return cursor.lastrowid
+    if not row:
+        return None
+    return bytes(row['data'])
+
+
+def put_image_blob(image_id: int, data: bytes) -> None:
+    """Store image bytes, replacing any previous blob."""
+    db = get_database()
+    with db.get_connection() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO image_blobs (image_id, data) VALUES (?, ?)",
+            (image_id, sqlite3.Binary(data))
+        )
+        conn.commit()
+
+
+def drop_image_blob(image_id: int) -> None:
+    """Forget an image's stored bytes (after they were written to disk)."""
+    db = get_database()
+    db.execute("DELETE FROM image_blobs WHERE image_id = ?", (image_id,))
+
+
+def set_image_storage(image_id: int, storage: str) -> None:
+    """Record where an image's bytes currently live."""
+    db = get_database()
+    db.execute(
+        "UPDATE images SET storage = ? WHERE id = ?",
+        ('db' if storage == 'db' else 'file', image_id)
+    )
+
+
+def get_project_backup(project_id: int) -> bool:
+    """Whether imports for this project are copied into the project folder."""
+    project = get_project(project_id)
+    if not project:
+        return True
+    # Old rows read as NULL before the migration ran; default to on.
+    value = project.get('backup_enabled')
+    return True if value is None else bool(value)
+
+
+def set_project_backup(project_id: int, enabled: bool) -> bool:
+    """Persist the project-wide backup choice."""
+    return update_project(project_id, backup_enabled=1 if enabled else 0)
 
 def get_image(image_id: int) -> Optional[Dict]:
     """Get image by ID."""
@@ -333,10 +492,22 @@ def update_image(image_id: int, **kwargs) -> bool:
     return cursor.rowcount > 0
 
 def delete_image(image_id: int) -> bool:
-    """Delete image and its annotation."""
+    """Delete image and its annotation.
+
+    The blob cascades with the row; the materialised cache copy is removed
+    explicitly so a deleted image never lingers in app data.
+    """
     db = get_database()
+    image = get_image(image_id)
     cursor = db.execute("DELETE FROM images WHERE id = ?", (image_id,))
-    return cursor.rowcount > 0
+    deleted = cursor.rowcount > 0
+    if deleted and image:
+        try:
+            from annotation_engine.core.image_store import purge_cache
+            purge_cache(image.get('project_id'), image_id)
+        except Exception:  # cache cleanup must never fail a delete
+            pass
+    return deleted
 
 # Annotation CRUD
 def save_annotation(image_id: int, data: Dict, version: int = 1) -> int:

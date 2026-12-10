@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QLabel, QProgressBar, QPushButton
 )
 from PySide6.QtCore import Qt, Signal, Slot
+from annotation_engine.ui.theme import set_role
 
 
 class ProgressDialog(QDialog):
@@ -29,7 +30,7 @@ class ProgressDialog(QDialog):
         layout.addWidget(self.progress_bar)
         
         self.detail_label = QLabel("")
-        self.detail_label.setStyleSheet("color: #6b7280; font-size: 12px;")
+        set_role(self.detail_label, "muted")
         layout.addWidget(self.detail_label)
         
         # Cancel button

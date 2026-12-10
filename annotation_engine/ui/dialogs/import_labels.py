@@ -6,15 +6,16 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from PySide6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QGroupBox,
+    QDialog, QVBoxLayout, QHBoxLayout, QGroupBox, QLabel,
     QPushButton, QFileDialog, QComboBox, QCheckBox, QFormLayout,
     QMessageBox
 )
 
 from annotation_engine.core.database import (
-    get_project, get_project_images, get_annotation, save_annotation,
-    update_image
+    get_project, get_project_backup, get_project_images, get_annotation,
+    save_annotation, update_image,
 )
+from annotation_engine.ui.theme import set_role
 
 
 class ImportLabelsDialog(QDialog):
@@ -64,6 +65,28 @@ class ImportLabelsDialog(QDialog):
         
         self.overwrite_check = QCheckBox("Overwrite existing annotations")
         options_layout.addRow(self.overwrite_check)
+
+        # Backup: mirror each annotation to <project>/labels/<stem>.json.
+        # Seeded from the project, matching the toolbar toggle.
+        self.backup_check = QCheckBox(
+            "Write label files into the project folder"
+        )
+        try:
+            self.backup_check.setChecked(get_project_backup(self.project_id))
+        except Exception:
+            self.backup_check.setChecked(True)
+        self.backup_check.toggled.connect(self._onBackupToggled)
+        options_layout.addRow(self.backup_check)
+
+        self.backup_hint = QLabel(
+            "Applies to this import only. Annotations are stored in the "
+            "database and can be mirrored to the folder later with the "
+            "Backup toggle in the toolbar."
+        )
+        self.backup_hint.setWordWrap(True)
+        set_role(self.backup_hint, "muted")
+        self.backup_hint.setVisible(not self.backup_check.isChecked())
+        options_layout.addRow(self.backup_hint)
         
         layout.addWidget(options_group)
         
@@ -82,6 +105,11 @@ class ImportLabelsDialog(QDialog):
         
         layout.addLayout(buttons)
     
+    def _onBackupToggled(self, enabled: bool):
+        """Show the storage hint only when backup is off."""
+        if hasattr(self, "backup_hint"):
+            self.backup_hint.setVisible(not enabled)
+
     def selectFiles(self):
         files, _ = QFileDialog.getOpenFileNames(
             self, "Select LabelMe JSON Files", str(Path.home()),
@@ -234,7 +262,9 @@ class ImportLabelsDialog(QDialog):
 
         base_path = Path(project['base_path'])
         labels_dir = base_path / 'labels'
-        labels_dir.mkdir(parents=True, exist_ok=True)
+        write_mirrors = self.backup_check.isChecked()
+        if write_mirrors:
+            labels_dir.mkdir(parents=True, exist_ok=True)
 
         images = get_project_images(self.project_id)
         indexes = self._build_indexes(images)
@@ -268,8 +298,9 @@ class ImportLabelsDialog(QDialog):
                 save_annotation(image['id'], data)
                 update_image(image['id'], has_annotation=1)
 
-                with open(label_path, 'w', encoding='utf-8') as handle:
-                    json.dump(data, handle, indent=2)
+                if write_mirrors:
+                    with open(label_path, 'w', encoding='utf-8') as handle:
+                        json.dump(data, handle, indent=2)
                 imported += 1
             except Exception as exc:
                 failed += 1

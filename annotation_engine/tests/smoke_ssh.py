@@ -470,6 +470,63 @@ wait_until(lambda: window._sync_job is None)
 check("changed database is uploaded",
       any(u.endswith("annotation_engine.db") for u in sftp.uploads), sftp.uploads)
 
+# ------------------------------------------------- database snapshot safety
+# The snapshot used to run without a read transaction, so a write landing
+# mid-copy made SQLite restart it; the job could then never finish and the
+# process would not exit. It must also notice a cancel between chunks.
+import threading
+
+from annotation_engine.services.ssh_sync import _create_snapshot
+
+snap_src = TMP / "snap_src.db"
+snap_conn = sqlite3.connect(snap_src)
+snap_conn.execute("PRAGMA journal_mode=WAL")
+snap_conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)")
+snap_conn.executemany("INSERT INTO t (v) VALUES (?)", [(b"x" * 4000,)] * 800)
+snap_conn.commit()
+snap_conn.close()
+
+stop_writes = threading.Event()
+
+
+def _hammer():
+    writer = sqlite3.connect(snap_src, timeout=30)
+    while not stop_writes.is_set():
+        writer.execute("UPDATE t SET v=? WHERE id=?", (b"y" * 4000, 1))
+        writer.commit()
+    writer.close()
+
+
+writer_thread = threading.Thread(target=_hammer, daemon=True)
+writer_thread.start()
+snap_start = time.monotonic()
+snap_size = _create_snapshot(snap_src, TMP / "snap_copy.db")
+snap_elapsed = time.monotonic() - snap_start
+stop_writes.set()
+writer_thread.join(5)
+
+check("the snapshot finishes while the database is being written",
+      snap_elapsed < 20, f"{snap_elapsed:.1f}s")
+check("the snapshot is a complete copy", snap_size > 0)
+snap_check = sqlite3.connect(TMP / "snap_copy.db")
+check("the snapshot copy is valid",
+      snap_check.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
+check("the snapshot contains every row",
+      snap_check.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 800)
+snap_check.close()
+
+
+def _cancel_step(_remaining, _total):
+    raise InterruptedError("cancelled")
+
+
+try:
+    _create_snapshot(snap_src, TMP / "snap_cancel.db", on_step=_cancel_step)
+    cancelled_snapshot = False
+except InterruptedError:
+    cancelled_snapshot = True
+check("cancelling a snapshot stops it", cancelled_snapshot)
+
 # Cancelling a long transfer stops the job without an error dialog.
 class SlowSyncClient(FakeRemoteClient):
     def upload(self, local_path, remote_path, callback=None):

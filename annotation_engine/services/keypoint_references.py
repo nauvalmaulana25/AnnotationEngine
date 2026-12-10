@@ -50,6 +50,7 @@ from annotation_engine.core.database import (
     get_project_annotations,
     get_project_images,
 )
+from annotation_engine.core.image_store import cache_path_for, resolve_image_path
 
 # LabelMe shape types that can act as the parent object of a keypoint.
 OBJECT_SHAPE_TYPES = {"rectangle", "polygon", "circle", "ellipse", "linestrip"}
@@ -425,8 +426,15 @@ def build_reference(
         shapes = list(annotation["data"].get("shapes") or []) if annotation else []
 
     objects, orphans = assign_keypoints_to_objects(shapes)
+    # A database-backed image has no file in the project. Record the path it
+    # *will* have once materialised: the picker builds a reference for every
+    # image and must not copy blobs to disk on the UI thread. Callers that
+    # actually open the image run :func:`materialise_reference` first.
     relative = image.get("relative_path") or image.get("filename") or ""
-    image_path = os.path.join(project["base_path"], relative) if relative else ""
+    if (image.get("storage") or "file") == "db":
+        image_path = str(cache_path_for(image))
+    else:
+        image_path = os.path.join(project["base_path"], relative) if relative else ""
     # ``match_in_object`` crops the reference from its own image, so every
     # object must carry the source path.  Attaching it here (rather than in the
     # caller) keeps ``objects_with_keypoints`` usable on its own.
@@ -444,6 +452,28 @@ def build_reference(
         "state": _state(objects, orphans),
         "shape_count": len(shapes),
     }
+
+
+def materialise_reference(reference: Optional[dict]) -> Optional[dict]:
+    """Make a reference's ``image_path`` point at a readable file.
+
+    Database-backed images are written to the scratch cache here, on the
+    worker thread that is about to read them, rather than while the picker is
+    being populated.
+    """
+    if not reference:
+        return reference
+    image = get_image(int(reference.get("image_id") or 0))
+    if not image:
+        return reference
+    project = get_project(image.get("project_id"))
+    path = resolve_image_path(image, project)
+    if not path:
+        return reference
+    reference["image_path"] = path
+    for obj in reference.get("objects") or []:
+        obj["image_path"] = path
+    return reference
 
 
 def list_reference_candidates(

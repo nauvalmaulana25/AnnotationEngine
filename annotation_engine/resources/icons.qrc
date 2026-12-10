@@ -1,8 +1,46 @@
 <!DOCTYPE RCC><RCC version="1.0">
 <qresource>
+    <!-- Stylesheet-referenced icons. QSS cannot recolour an SVG, so each
+         theme points at its own variant (see ui/theme.py). -->
     <file>icons/close.svg</file>
+    <file>icons/close-dark.svg</file>
     <file>icons/maximize.svg</file>
+    <file>icons/maximize-dark.svg</file>
     <file>icons/chevron-down.svg</file>
+    <file>icons/chevron-down-dark.svg</file>
+    <file>icons/chevron-up.svg</file>
+    <file>icons/chevron-up-dark.svg</file>
     <file>icons/check.svg</file>
+
+    <!-- Loaded through ui/icons.themed_icon() rather than the stylesheet.
+         Registering them keeps a packaged build from losing the toolbar if
+         the icons directory is not shipped alongside the executable. -->
+    <file>icons/auto-segment.svg</file>
+    <file>icons/convert-to-bbox.svg</file>
+    <file>icons/database.svg</file>
+    <file>icons/download.svg</file>
+    <file>icons/eye.svg</file>
+    <file>icons/eye-off.svg</file>
+    <file>icons/grid.svg</file>
+    <file>icons/home.svg</file>
+    <file>icons/image-plus.svg</file>
+    <file>icons/list.svg</file>
+    <file>icons/map-pin.svg</file>
+    <file>icons/mouse-pointer.svg</file>
+    <file>icons/oriented-rectangle.svg</file>
+    <file>icons/polygon.svg</file>
+    <file>icons/redo.svg</file>
+    <file>icons/rotate-ccw.svg</file>
+    <file>icons/rotate-cw.svg</file>
+    <file>icons/save.svg</file>
+    <file>icons/select-images.svg</file>
+    <file>icons/sparkles.svg</file>
+    <file>icons/square.svg</file>
+    <file>icons/tags.svg</file>
+    <file>icons/trash.svg</file>
+    <file>icons/undo.svg</file>
+    <file>icons/upload-cloud.svg</file>
+    <file>icons/zoom-in.svg</file>
+    <file>icons/zoom-out.svg</file>
 </qresource>
 </RCC>

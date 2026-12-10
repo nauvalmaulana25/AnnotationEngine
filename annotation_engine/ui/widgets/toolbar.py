@@ -8,15 +8,11 @@ from PySide6.QtWidgets import (
     QComboBox, QSpinBox, QWidgetAction, QSizePolicy
 )
 from PySide6.QtCore import Signal, Slot, Qt, QSize, QSignalBlocker
-from PySide6.QtGui import QIcon, QAction
+from PySide6.QtGui import QAction
 
-from annotation_engine.config import TOOL_NAMES, SHORTCUTS, COLORS, ICONS_DIR
-
-
-def _icon(name: str) -> QIcon:
-    """Load a toolbar icon, or an empty one when the resource is missing."""
-    icon_path = ICONS_DIR / name
-    return QIcon(str(icon_path)) if icon_path.exists() else QIcon()
+from annotation_engine.config import TOOL_NAMES, SHORTCUTS, COLORS
+from annotation_engine.ui.icons import themed_icon
+from annotation_engine.ui.theme import set_role
 
 
 class AnnotationToolbar(QToolBar):
@@ -35,6 +31,7 @@ class AnnotationToolbar(QToolBar):
     redoRequested = Signal()
     deleteRequested = Signal()
     selectImagesToggled = Signal(bool)
+    backupToggled = Signal(bool)
     welcomeRequested = Signal()
     
     def __init__(self, parent=None):
@@ -46,6 +43,8 @@ class AnnotationToolbar(QToolBar):
         
         self.current_tool = "select"
         self.project_loaded = False
+        # (action, icon name) pairs, re-tinted when the theme changes.
+        self._icon_actions = []
         
         self.setupUI()
     
@@ -62,7 +61,7 @@ class AnnotationToolbar(QToolBar):
         ]
         
         for tool_id, label, shortcut, icon_name in tools:
-            action = QAction(_icon(f"{icon_name}.svg"), label, self)
+            action = self._iconAction(f"{icon_name}.svg", label)
             # The Tools menu owns the shortcut; duplicating it here makes Qt
             # report an ambiguous shortcut overload and fires neither action.
             action.setCheckable(True)
@@ -76,9 +75,7 @@ class AnnotationToolbar(QToolBar):
 
         # Auto-Segment: changes what the bbox tool produces, so it sits with
         # the drawing tools rather than among the file actions.
-        self.auto_segment_action = QAction(
-            _icon("auto-segment.svg"), "Auto-Segment", self
-        )
+        self.auto_segment_action = self._iconAction("auto-segment.svg", "Auto-Segment")
         self.auto_segment_action.setCheckable(True)
         self.auto_segment_action.setToolTip(
             "Turn each new bounding box into a segment automatically"
@@ -87,9 +84,7 @@ class AnnotationToolbar(QToolBar):
         self.addAction(self.auto_segment_action)
 
         # Convert to BBox: the inverse of Auto-Segment, applied to a selection.
-        self.convert_to_bbox_action = QAction(
-            _icon("convert-to-bbox.svg"), "Convert to BBox…", self
-        )
+        self.convert_to_bbox_action = self._iconAction("convert-to-bbox.svg", "Convert to BBox…")
         self.convert_to_bbox_action.setToolTip(
             "Replace segments with their bounding boxes (choose a scope)"
         )
@@ -101,9 +96,7 @@ class AnnotationToolbar(QToolBar):
 
         # Auto-annotate: it creates shapes like the tools above, so it belongs
         # in the tool group rather than between Export and Save.
-        auto_annotate_action = QAction(
-            _icon("sparkles.svg"), "Auto Annotate", self
-        )
+        auto_annotate_action = self._iconAction("sparkles.svg", "Auto Annotate")
         auto_annotate_action.setToolTip("Auto Annotate (Ctrl+Shift+A)")
         auto_annotate_action.triggered.connect(self.autoAnnotateRequested)
         self.addAction(auto_annotate_action)
@@ -111,25 +104,36 @@ class AnnotationToolbar(QToolBar):
         self.addSeparator()
         
         # Import/Export actions
-        import_images_action = QAction(_icon("image-plus.svg"), "Import Images", self)
+        import_images_action = self._iconAction("image-plus.svg", "Import Images")
         import_images_action.setToolTip("Import Images (Ctrl+I)")
         import_images_action.triggered.connect(self.importImagesRequested)
         self.addAction(import_images_action)
         
-        import_labels_action = QAction(_icon("tags.svg"), "Import Labels", self)
+        import_labels_action = self._iconAction("tags.svg", "Import Labels")
         import_labels_action.setToolTip("Import Labels")
         import_labels_action.triggered.connect(self.importLabelsRequested)
         self.addAction(import_labels_action)
+
+        # Backup: one project-wide switch next to the two import actions,
+        # because it decides what those imports write. Checked means imports
+        # are copied into the project folder; unchecked means they live only
+        # in the database.
+        self.backup_action = self._iconAction("database.svg", "Backup")
+        self.backup_action.setCheckable(True)
+        self.backup_action.setChecked(True)
+        self.backup_action.setToolTip(self._backupTooltip(True))
+        self.backup_action.toggled.connect(self._onBackupToggled)
+        self.addAction(self.backup_action)
         
         self.addSeparator()
         
-        export_action = QAction(_icon("download.svg"), "Export Dataset", self)
+        export_action = self._iconAction("download.svg", "Export Dataset")
         export_action.setToolTip("Export Dataset (Ctrl+E)")
         export_action.triggered.connect(self.exportRequested)
         self.addAction(export_action)
         
         # SSH-only: hidden entirely for local projects (see setSshMode).
-        self.sync_action = QAction(_icon("upload-cloud.svg"), "Sync to SSH", self)
+        self.sync_action = self._iconAction("upload-cloud.svg", "Sync to SSH")
         self.sync_action.setToolTip("Upload annotations and a database snapshot to the server")
         self.sync_action.triggered.connect(self.syncRequested)
         self.sync_action.setVisible(False)
@@ -138,19 +142,19 @@ class AnnotationToolbar(QToolBar):
         self.addSeparator()
         
         # Undo/Redo (menu actions own the keyboard shortcuts)
-        self.undo_action = QAction(_icon("undo.svg"), "Undo", self)
+        self.undo_action = self._iconAction("undo.svg", "Undo")
         self.undo_action.setToolTip("Undo (Ctrl+Z)")
         self.undo_action.setEnabled(False)
         self.undo_action.triggered.connect(self.undoRequested)
         self.addAction(self.undo_action)
         
-        self.redo_action = QAction(_icon("redo.svg"), "Redo", self)
+        self.redo_action = self._iconAction("redo.svg", "Redo")
         self.redo_action.setToolTip("Redo (Ctrl+Shift+Z)")
         self.redo_action.setEnabled(False)
         self.redo_action.triggered.connect(self.redoRequested)
         self.addAction(self.redo_action)
 
-        self.delete_action = QAction(_icon("trash.svg"), "Delete", self)
+        self.delete_action = self._iconAction("trash.svg", "Delete")
         self.delete_action.setToolTip("Delete selected shapes (Del)")
         self.delete_action.setEnabled(False)
         self.delete_action.triggered.connect(self.deleteRequested)
@@ -158,9 +162,7 @@ class AnnotationToolbar(QToolBar):
 
         # Select Images: turns plain clicks on the image grid into
         # add/remove-selection toggles instead of opening the image.
-        self.select_images_action = QAction(
-            _icon("select-images.svg"), "Select Images", self
-        )
+        self.select_images_action = self._iconAction("select-images.svg", "Select Images")
         self.select_images_action.setCheckable(True)
         self.select_images_action.setToolTip(
             "Select images for batch tools without opening them"
@@ -184,11 +186,26 @@ class AnnotationToolbar(QToolBar):
         self.addSeparator()
         
         # Welcome / Project screen action
-        self.welcome_action = QAction(_icon("home.svg"), "Welcome Screen", self)
+        self.welcome_action = self._iconAction("home.svg", "Welcome Screen")
         self.welcome_action.setToolTip("Return to Welcome Screen (Ctrl+Shift+W)")
         self.welcome_action.triggered.connect(self.welcomeRequested)
         self.addAction(self.welcome_action)
     
+    def _iconAction(self, icon_name: str, text: str) -> QAction:
+        """A QAction whose icon is re-tinted with the active theme."""
+        action = QAction(themed_icon(icon_name), text, self)
+        self._icon_actions.append((action, icon_name))
+        return action
+
+    def refreshIcons(self):
+        """Re-render every action icon for the current theme.
+
+        Icon pixmaps are tinted at load time, so a theme switch has to rebuild
+        them; a stylesheet cannot recolour an SVG.
+        """
+        for action, icon_name in self._icon_actions:
+            action.setIcon(themed_icon(icon_name))
+
     def onToolAction(self, tool_id: str):
         """Handle tool action triggered."""
         # Update checked state
@@ -218,6 +235,7 @@ class AnnotationToolbar(QToolBar):
         self.auto_segment_action.setEnabled(loaded)
         self.convert_to_bbox_action.setEnabled(loaded)
         self.select_images_action.setEnabled(loaded)
+        self.backup_action.setEnabled(loaded)
         if not loaded:
             self.undo_action.setEnabled(False)
             self.redo_action.setEnabled(False)
@@ -232,6 +250,35 @@ class AnnotationToolbar(QToolBar):
 
     def isSelectImagesEnabled(self) -> bool:
         return self.select_images_action.isChecked()
+
+    # ------------------------------------------------------------------
+    # Backup toggle
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _backupTooltip(enabled: bool) -> str:
+        if enabled:
+            return ("Backup on — imported images and label files are copied "
+                    "into the project folder")
+        return ("Backup off — imported images and labels are stored only in "
+                "the database")
+
+    def _onBackupToggled(self, checked: bool):
+        self.backup_action.setToolTip(self._backupTooltip(checked))
+        self.backupToggled.emit(bool(checked))
+
+    def setBackupEnabled(self, enabled: bool):
+        """Reflect the project's stored choice without re-emitting."""
+        blocker = QSignalBlocker(self.backup_action)
+        self.backup_action.setChecked(bool(enabled))
+        del blocker
+        self.backup_action.setToolTip(self._backupTooltip(bool(enabled)))
+
+    def isBackupEnabled(self) -> bool:
+        return self.backup_action.isChecked()
+
+    def setBackupBusy(self, busy: bool):
+        """Lock the toggle while its background move is running."""
+        self.backup_action.setEnabled(not busy and self.project_loaded)
 
     def setAutoSegment(self, enabled: bool):
         """Reflect the stored Auto-Segment preference without re-emitting."""
@@ -256,10 +303,10 @@ class AnnotationToolbar(QToolBar):
         """Update selection count label."""
         if count > 0:
             self.selection_label.setText(f"{count} selected")
-            self.selection_label.setStyleSheet("color: #3b82f6; font-weight: 500;")
+            set_role(self.selection_label, "accent")
         else:
             self.selection_label.setText("0 selected")
-            self.selection_label.setStyleSheet("color: #9ca3af;")
+            set_role(self.selection_label, "muted")
     
     def setUndoRedoEnabled(self, can_undo: bool, can_redo: bool):
         """Update undo/redo enabled state."""

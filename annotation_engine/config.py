@@ -30,9 +30,15 @@ LOGS_DIR = APP_DATA_DIR / 'logs'
 ICONS_DIR = Path(__file__).parent / 'resources' / 'icons'
 # Local cache for images pulled from SSH projects (copy-on-demand).
 SSH_CACHE_DIR = APP_DATA_DIR / 'ssh_cache'
+# Scratch space for images stored in the database. Canvas, model and export
+# code all need a real path, so a database image is written here on demand and
+# removed when its project closes. This is a cache, not a backup: the bytes in
+# the database remain the only copy.
+DB_IMAGE_CACHE_DIR = APP_DATA_DIR / 'db_image_cache'
 
 # Ensure directories exist
-for d in [APP_DATA_DIR, MODELS_DIR, PROJECTS_DIR, LOGS_DIR, SSH_CACHE_DIR]:
+for d in [APP_DATA_DIR, MODELS_DIR, PROJECTS_DIR, LOGS_DIR, SSH_CACHE_DIR,
+          DB_IMAGE_CACHE_DIR]:
     d.mkdir(parents=True, exist_ok=True)
 
 
