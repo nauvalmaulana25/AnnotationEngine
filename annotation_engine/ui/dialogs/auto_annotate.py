@@ -57,6 +57,13 @@ YOLOE_OUTPUT_RECTANGLE = "rectangle"
 # Height cap for the label checklist; projects can have many labels.
 LABEL_LIST_MAX_HEIGHT = 130
 
+# Bounds for the reference picker.  A row is ~48 px once the QSS item padding
+# and margin are applied, so 150 px keeps three rows visible before the list
+# scrolls.  Without a floor the list was the only flexible widget in the form
+# and absorbed the whole height shortfall, collapsing to a single row.
+REFERENCE_LIST_MIN_HEIGHT = 150
+REFERENCE_LIST_MAX_HEIGHT = 290
+
 # Settings key holding the last chosen inference device.
 DEVICE_SETTING_KEY = "auto_annotate/device"
 # Last chosen image scope for the keypoint tab.
@@ -72,6 +79,33 @@ def reference_label(candidate: dict) -> str:
     """Row text for a reference image: name plus readiness."""
     name = candidate.get("filename") or str(candidate.get("image_id"))
     return f"{name} — {reference_summary(candidate)}"
+
+
+def reference_filter_button(text: str, slot) -> QPushButton:
+    """A bulk-select button sized to its own label.
+
+    These were capped at 64 px, but ``QPushButton`` adds 16 px of padding on
+    each side plus a 1 px border, so the cap clipped the wider labels
+    ("Objects", "Points", "Ready") at both ends: the button centres its text
+    and paints the overflow off either edge.
+    """
+    button = QPushButton(text)
+    button.clicked.connect(slot)
+    return button
+
+
+def scrollable_page(page: QWidget) -> QScrollArea:
+    """Wrap a tall form page so it scrolls instead of dictating the height.
+
+    A tab full of fixed-height controls otherwise sets the dialog's minimum
+    height above the screen, and the flexible widgets inside it — the
+    reference list — absorb the whole shortfall and collapse to one row.
+    """
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setWidget(page)
+    return scroll
 
 
 def load_reference_ids(key: str) -> List[int]:
@@ -113,7 +147,8 @@ class ReferenceListWidget(QListWidget):
         super().__init__(parent)
         self._candidates = {}
         self.setMinimumWidth(320)
-        self.setMaximumHeight(110)
+        self.setMinimumHeight(REFERENCE_LIST_MIN_HEIGHT)
+        self.setMaximumHeight(REFERENCE_LIST_MAX_HEIGHT)
         self.setUniformItemSizes(True)
         self.setSelectionMode(QAbstractItemView.SingleSelection)
         self.setToolTip(
@@ -644,10 +679,9 @@ class AutoAnnotateDialog(QDialog):
             )),
             ("None", self.yoloe_reference_list.clearChecks),
         ):
-            button = QPushButton(text)
-            button.setMaximumWidth(64)
-            button.clicked.connect(slot)
-            reference_buttons.addWidget(button)
+            reference_buttons.addWidget(
+                reference_filter_button(text, slot)
+            )
 
         self.yoloe_annotate_btn = QPushButton("Annotate…")
         self.yoloe_annotate_btn.setToolTip(
@@ -720,7 +754,12 @@ class AutoAnnotateDialog(QDialog):
         self.yoloe_btn.clicked.connect(self._emitRunYoloe)
         yoloe_layout.addRow(self.yoloe_btn)
         
-        tabs.addTab(yoloe_tab, "YOLO-E")
+        # Visual-reference mode adds the picker, which pushes the form past a
+        # laptop screen.  Scrolling it keeps the reference list at its floor
+        # instead of letting the form dictate the dialog's minimum height.
+        self.yoloe_page = yoloe_tab
+        self.yoloe_tab = scrollable_page(yoloe_tab)
+        tabs.addTab(self.yoloe_tab, "YOLO-E")
         
         # MobileSAM tab
         sam_tab = QWidget()
@@ -893,7 +932,6 @@ class AutoAnnotateDialog(QDialog):
         
         # Keypoints tab (YOLO-E localisation + centroid / DINOv2 transfer)
         keypoints_tab = QWidget()
-        self.keypoints_tab = keypoints_tab
         keypoints_layout = QFormLayout(keypoints_tab)
 
         self.keypoint_localizer = QComboBox()
@@ -982,10 +1020,9 @@ class AutoAnnotateDialog(QDialog):
             )),
             ("None", self.keypoint_reference_list.clearChecks),
         ):
-            button = QPushButton(text)
-            button.setMaximumWidth(64)
-            button.clicked.connect(slot)
-            keypoint_reference_buttons.addWidget(button)
+            keypoint_reference_buttons.addWidget(
+                reference_filter_button(text, slot)
+            )
 
         self.keypoint_annotate_btn = QPushButton("Annotate…")
         self.keypoint_annotate_btn.setToolTip(
@@ -1123,7 +1160,12 @@ class AutoAnnotateDialog(QDialog):
         self.keypoint_btn.clicked.connect(self._emitRunKeypoints)
         keypoints_layout.addRow(self.keypoint_btn)
 
-        tabs.addTab(keypoints_tab, "Keypoints")
+        # The form is taller than a laptop screen.  Scrolling it keeps the
+        # dialog at a usable size instead of letting the form dictate the
+        # minimum height and squeeze the reference list to one row.
+        self.keypoints_page = keypoints_tab
+        self.keypoints_tab = scrollable_page(keypoints_tab)
+        tabs.addTab(self.keypoints_tab, "Keypoints")
         
         layout.addWidget(tabs)
         

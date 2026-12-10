@@ -192,13 +192,15 @@ QSpinBox::down-button {{ subcontrol-origin: border; subcontrol-position: bottom 
 QProgressBar {{ border: none; border-radius: 3px; background-color: {bg_tertiary}; text-align: center; height: 6px; color: transparent; }}
 QProgressBar::chunk {{ background-color: {primary}; border-radius: 3px; }}
 
-QScrollBar:vertical {{ width: 8px; background: transparent; margin: 0; }}
-QScrollBar::handle:vertical {{ background: {text_muted}; border-radius: 4px; min-height: 30px; margin: 4px; }}
+/* The handle margin must stay narrower than half the track, otherwise the
+   handle is inset to zero width and the scrollbar disappears entirely. */
+QScrollBar:vertical {{ width: 10px; background: transparent; margin: 0; }}
+QScrollBar::handle:vertical {{ background: {text_muted}; border-radius: 3px; min-height: 30px; margin: 4px 3px; }}
 QScrollBar::handle:vertical:hover {{ background: {text_secondary}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 
-QScrollBar:horizontal {{ height: 8px; background: transparent; margin: 0; }}
-QScrollBar::handle:horizontal {{ background: {text_muted}; border-radius: 4px; min-width: 30px; margin: 4px; }}
+QScrollBar:horizontal {{ height: 10px; background: transparent; margin: 0; }}
+QScrollBar::handle:horizontal {{ background: {text_muted}; border-radius: 3px; min-width: 30px; margin: 3px 4px; }}
 QScrollBar::handle:horizontal:hover {{ background: {text_secondary}; }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
 
