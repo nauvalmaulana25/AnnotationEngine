@@ -16,7 +16,8 @@ from annotation_engine.config import (
     APP_NAME, APP_VERSION, PROJECTS_DIR, DEFAULT_SETTINGS
 )
 from annotation_engine.core.database import (
-    get_database, get_all_projects, get_project, get_recent_projects, add_recent_project
+    get_database, get_all_projects, get_project, get_projects_by_recency,
+    add_recent_project
 )
 from annotation_engine.ui.dialogs.project_dialog import ProjectDialog
 
@@ -288,17 +289,17 @@ class WelcomeWindow(QDialog):
                 widget.deleteLater()
     
     def loadRecentProjects(self):
-        """Load recent projects from settings."""
+        """Load every project, most recently used first."""
         self._clearRecentRows()
         
-        recent_ids = get_recent_projects()
+        # Not just the ten-slot recent list: a project the user has not opened
+        # for a while (or one evicted by deletions) must still be reachable,
+        # so any project missing from the recent list is appended by recency.
+        projects = get_projects_by_recency()
         found_any = False
         
-        if recent_ids:
-            for pid in recent_ids[:10]:
-                project = get_project(pid)
-                if not project:
-                    continue
+        if projects:
+            for project in projects:
                 found_any = True
                 row = RecentProjectRow(
                     project, self.openProject, self.deleteProject
@@ -307,7 +308,7 @@ class WelcomeWindow(QDialog):
                 self.recent_layout.insertWidget(
                     self.recent_layout.count() - 1, row
                 )
-                self.recent_rows.append((pid, row))
+                self.recent_rows.append((project['id'], row))
         
         if not found_any:
             placeholder = QLabel("No recent projects")
@@ -328,7 +329,9 @@ class WelcomeWindow(QDialog):
             description = dialog.description()
             
             from annotation_engine.core.database import create_project
-            project_id = create_project(name, base_path, description)
+            project_id = create_project(
+                name, base_path, description, dialog.backupEnabled()
+            )
             
             self.openProject(project_id)
     

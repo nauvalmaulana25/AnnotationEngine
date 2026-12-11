@@ -28,7 +28,8 @@ from annotation_engine.core.database import (
     get_database, create_project, get_project, get_all_projects,
     update_project, delete_project, get_project_images, add_image, get_image,
     update_image, save_annotation, get_annotation, get_setting, set_setting,
-    add_recent_project, get_recent_projects, clean_database,
+    add_recent_project, clean_database,
+    get_projects_by_recency,
     get_project_labels, save_project_labels, rename_label_in_project,
     label_in_use, get_project_annotations, get_last_image_id, set_last_image_id,
     get_project_backup,
@@ -675,7 +676,9 @@ class MainWindow(QMainWindow):
             base_path = dialog.basePath()
             description = dialog.description()
             
-            project_id = create_project(name, base_path, description)
+            project_id = create_project(
+                name, base_path, description, dialog.backupEnabled()
+            )
             self.loadProject(project_id)
     
     def openProject(self):
@@ -4763,18 +4766,19 @@ class MainWindow(QMainWindow):
     
     # Settings persistence
     def loadRecentProjectsMenu(self):
-        """Populate recent projects menu."""
+        """Populate the recent projects menu, most recently used first."""
         self.recent_menu.clear()
-        recent = get_recent_projects()
-        for pid in recent[:10]:
-            project = get_project(pid)
-            if project:
-                action = QAction(f"{project['name']} ({project['base_path']})", self)
-                action.setData(pid)
-                action.triggered.connect(lambda checked, p=pid: self.loadProject(p))
-                self.recent_menu.addAction(action)
+        # Same ordering as the welcome screen: every project is reachable,
+        # not only the ones in the capped recent list.
+        projects = get_projects_by_recency()
+        for project in projects:
+            pid = project['id']
+            action = QAction(f"{project['name']} ({project['base_path']})", self)
+            action.setData(pid)
+            action.triggered.connect(lambda checked, p=pid: self.loadProject(p))
+            self.recent_menu.addAction(action)
         
-        if not recent:
+        if not projects:
             action = QAction("No recent projects", self)
             action.setEnabled(False)
             self.recent_menu.addAction(action)

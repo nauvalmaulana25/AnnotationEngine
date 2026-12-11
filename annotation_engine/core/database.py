@@ -203,8 +203,14 @@ def get_database() -> Database:
     return _db_instance
 
 # Project CRUD
-def create_project(name: str, base_path: str, description: str = "") -> int:
-    """Create a new project with folder structure."""
+def create_project(name: str, base_path: str, description: str = "",
+                   backup_enabled: bool = True) -> int:
+    """Create a new project with folder structure.
+
+    ``backup_enabled`` records the storage choice made in the create dialog:
+    when true, imports are copied into the project folder; when false, they
+    live only in the database.
+    """
     import shutil
     from pathlib import Path
     
@@ -219,8 +225,8 @@ def create_project(name: str, base_path: str, description: str = "") -> int:
     (project_path / "exports").mkdir(exist_ok=True)
     
     cursor = db.execute(
-        "INSERT INTO projects (name, description, base_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-        (name, description, str(project_path), now, now)
+        "INSERT INTO projects (name, description, base_path, created_at, updated_at, backup_enabled) VALUES (?, ?, ?, ?, ?, ?)",
+        (name, description, str(project_path), now, now, 1 if backup_enabled else 0)
     )
     return cursor.lastrowid
 
@@ -298,6 +304,13 @@ def delete_project(project_id: int) -> bool:
     cursor = db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
     deleted = cursor.rowcount > 0
     if deleted:
+        # Drop the id from the recent list too. Leaving it behind used to
+        # consume one of the ten slots forever, so a handful of deleted
+        # projects could push every real project off the welcome screen.
+        recent = get_setting('recent_projects', [])
+        if project_id in recent:
+            recent = [pid for pid in recent if pid != project_id]
+            set_setting('recent_projects', recent)
         try:
             from annotation_engine.core.image_store import purge_cache
             purge_cache(project_id)
@@ -815,10 +828,33 @@ def set_last_image_id(project_id: int, image_id: Optional[int]) -> None:
     set_setting(f"last_image:{project_id}", int(image_id))
 
 # Recent projects
+def _existing_project_ids() -> set:
+    """Every project id currently in the database."""
+    db = get_database()
+    return {int(row['id']) for row in db.fetch_all("SELECT id FROM projects")}
+
+def _prune_recent(recent: List[int]) -> List[int]:
+    """Drop ids whose project no longer exists."""
+    if not isinstance(recent, (list, tuple)):
+        # A corrupted setting must not break the welcome screen.
+        return []
+    existing = _existing_project_ids()
+    pruned = []
+    for pid in recent:
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            continue
+        if pid in existing:
+            pruned.append(pid)
+    return pruned
+
 def add_recent_project(project_id: int) -> None:
     """Add project to recent list."""
     from annotation_engine.config import DEFAULT_SETTINGS
-    recent = get_setting('recent_projects', [])
+    # Prune first: a deleted project's id must not cost a real project a slot.
+    recent = _prune_recent(get_setting('recent_projects', []))
+    project_id = int(project_id)
     if project_id in recent:
         recent.remove(project_id)
     recent.insert(0, project_id)
@@ -826,5 +862,32 @@ def add_recent_project(project_id: int) -> None:
     set_setting('recent_projects', recent)
 
 def get_recent_projects() -> List[int]:
-    """Get recent project IDs."""
-    return get_setting('recent_projects', [])
+    """Get recent project IDs, ignoring projects that no longer exist.
+
+    Deleted projects used to stay in this list forever. Because the list is
+    capped, a handful of deletions could push every real project off the
+    welcome screen, so the stored value is pruned (and healed) on every read.
+    """
+    stored = get_setting('recent_projects', [])
+    recent = _prune_recent(stored)
+    if recent != stored:
+        set_setting('recent_projects', recent)
+    return recent
+
+def get_projects_by_recency(limit: Optional[int] = None) -> List[Dict]:
+    """Every project, most recently used first.
+
+    The recent list decides the order for projects the user has opened; any
+    project that was never opened (or was evicted from the capped list) is
+    appended by ``updated_at`` so nothing can be hidden from the welcome
+    screen.
+    """
+    recent = get_recent_projects()
+    projects = {int(p['id']): dict(p) for p in get_all_projects()}
+    ordered = [projects[pid] for pid in recent if pid in projects]
+    seen = {int(p['id']) for p in ordered}
+    # get_all_projects() is already ordered by updated_at desc.
+    ordered.extend(p for pid, p in projects.items() if pid not in seen)
+    if limit is not None:
+        ordered = ordered[:limit]
+    return ordered

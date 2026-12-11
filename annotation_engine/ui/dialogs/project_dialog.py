@@ -8,9 +8,11 @@ from typing import Optional
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QFormLayout, QLabel,
     QLineEdit, QPushButton, QFileDialog, QMessageBox, QTextEdit,
-    QHBoxLayout
+    QHBoxLayout, QCheckBox
 )
 from PySide6.QtCore import Qt
+
+from annotation_engine.ui.theme import set_role
 
 
 class ProjectDialog(QDialog):
@@ -24,7 +26,7 @@ class ProjectDialog(QDialog):
         
         self.setWindowTitle("Create Project" if mode == "create" else "Edit Project")
         self.setModal(True)
-        self.resize(500, 400)
+        self.resize(500, 470)
         
         self.setupUI()
         
@@ -59,16 +61,33 @@ class ProjectDialog(QDialog):
         form.addRow("Description:", self.description_input)
         
         layout.addLayout(form)
-        
+
+        # Backup choice, asked once when the project is created. The setting
+        # is project-wide and can be changed later from the toolbar toggle.
+        self.backup_check = QCheckBox(
+            "Do you want to enable file import backup?"
+        )
+        self.backup_check.setChecked(True)
+        self.backup_check.setVisible(self.mode == "create")
+        layout.addWidget(self.backup_check)
+
+        self.backup_hint = QLabel(
+            "When on, imported images and label files are copied into the "
+            "project folder. When off, they are stored only in the database. "
+            "You can change this later with the Backup button in the toolbar."
+        )
+        self.backup_hint.setWordWrap(True)
+        self.backup_hint.setVisible(self.mode == "create")
+        set_role(self.backup_hint, "muted")
+        layout.addWidget(self.backup_hint)
+
         # Info
         info_label = QLabel(
             "A project folder will be created with the following structure:\n"
             "  project_name/\n"
-            "    ├── images/     (imported images, when Backup is on)\n"
-            "    ├── labels/     (LabelMe JSON annotations, when Backup is on)\n"
-            "    └── exports/    (exported datasets)\n\n"
-            "With Backup off, images and labels are stored only in the "
-            "database. The toolbar's Backup toggle switches between the two."
+            "    ├── images/     (imported images)\n"
+            "    ├── labels/     (LabelMe JSON annotations)\n"
+            "    └── exports/    (exported datasets)"
         )
         info_label.setWordWrap(True)
         info_label.setObjectName("infoBlock")
@@ -103,6 +122,8 @@ class ProjectDialog(QDialog):
             self.name_input.setText(self.project_data.get('name', ''))
             self.path_input.setText(self.project_data.get('base_path', ''))
             self.description_input.setPlainText(self.project_data.get('description', ''))
+            value = self.project_data.get('backup_enabled')
+            self.backup_check.setChecked(True if value is None else bool(value))
     
     def validateAndAccept(self):
         """Validate inputs and accept."""
@@ -138,3 +159,7 @@ class ProjectDialog(QDialog):
     
     def description(self) -> str:
         return self.description_input.toPlainText().strip()
+
+    def backupEnabled(self) -> bool:
+        """Whether imports should be copied into the project folder."""
+        return self.backup_check.isChecked()

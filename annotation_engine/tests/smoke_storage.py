@@ -141,6 +141,49 @@ base = Path(project['base_path'])
 images_dir = base / "images"
 labels_dir = base / "labels"
 
+# ----------------------------------------------------------------------
+# Create dialog: the backup question is asked once, defaulting to on
+# ----------------------------------------------------------------------
+from annotation_engine.ui.dialogs.project_dialog import ProjectDialog
+from annotation_engine.config import ICONS_DIR
+from PySide6.QtCore import QFile
+import annotation_engine.resources.icons_rc  # noqa: F401  (resource paths)
+
+create_dialog = ProjectDialog(mode="create")
+check("the create dialog asks about backup",
+      hasattr(create_dialog, "backup_check"))
+check("the backup question is checked by default",
+      create_dialog.backup_check.isChecked())
+check("backupEnabled reports the default", create_dialog.backupEnabled() is True)
+create_dialog.backup_check.setChecked(False)
+check("backupEnabled follows the checkbox",
+      create_dialog.backupEnabled() is False)
+check("the backup question is shown when creating",
+      not create_dialog.backup_check.isHidden())
+edit_dialog = ProjectDialog(mode="edit")
+check("the backup question is hidden when editing",
+      edit_dialog.backup_check.isHidden())
+
+# The choice is written with the project row, not applied afterwards.
+off_pid = dbm.create_project("NoBackup", TMP / "projects",
+                             backup_enabled=False)
+check("creating with backup off stores the choice",
+      dbm.get_project_backup(off_pid) is False)
+check("creating with backup off still makes the exports folder",
+      (Path(dbm.get_project(off_pid)['base_path']) / "exports").is_dir())
+check("creating without the argument keeps backup on",
+      dbm.get_project_backup(pid) is True)
+
+# ----------------------------------------------------------------------
+# Backup icon: an archive glyph, not the database cylinder
+# ----------------------------------------------------------------------
+check("the backup icon exists", (ICONS_DIR / "archive.svg").exists())
+check("the old database icon is gone",
+      not (ICONS_DIR / "database.svg").exists())
+check("the backup icon is packaged",
+      QFile(":/icons/archive.svg").exists())
+
+
 dlg = ImportImagesDialog(project_id=pid)
 check("import images offers a backup checkbox", hasattr(dlg, "backup_check"))
 check("the checkbox defaults to the project setting (on)",

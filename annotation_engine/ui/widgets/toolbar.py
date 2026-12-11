@@ -118,7 +118,7 @@ class AnnotationToolbar(QToolBar):
         # because it decides what those imports write. Checked means imports
         # are copied into the project folder; unchecked means they live only
         # in the database.
-        self.backup_action = self._iconAction("database.svg", "Backup")
+        self.backup_action = self._iconAction("archive.svg", "Backup")
         self.backup_action.setCheckable(True)
         self.backup_action.setChecked(True)
         self.backup_action.setToolTip(self._backupTooltip(True))

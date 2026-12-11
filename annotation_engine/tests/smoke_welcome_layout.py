@@ -180,19 +180,58 @@ for pid in extra_ids:
 window.loadRecentProjects()
 for _ in range(3):
     app.processEvents()
-check("the list caps at ten recent projects",
-      window.recentProjectCount() == 10, window.recentProjectCount())
+check("every project gets a row, past the ten-slot recent cap",
+      window.recentProjectCount() == len(recent_ids) + len(extra_ids),
+      (window.recentProjectCount(), len(recent_ids) + len(extra_ids)))
 check("more than a screenful makes the section scroll",
       window.recent_scroll.verticalScrollBar().maximum() > 0,
       window.recent_scroll.verticalScrollBar().maximum())
-audit(window, "ten projects")
+audit(window, "many projects")
 
+# A project missing from the recent list must still be reachable: this is the
+# regression that hid NVR3_23okt, whose id had been evicted from the capped
+# list by projects that were later deleted.
 dbm.set_setting("recent_projects", [])
 window.loadRecentProjects()
 for _ in range(3):
     app.processEvents()
+check("an empty recent list still lists every project",
+      window.recentProjectCount() == len(recent_ids) + len(extra_ids),
+      window.recentProjectCount())
+check("the newest project is still first",
+      window.recent_rows[0][0] == extra_ids[-1],
+      (window.recent_rows[0][0], extra_ids[-1]))
+
+# ------------------------------------------------------------ deleted projects
+doomed = dbm.create_project("doomed", TMP / "projects")
+add_recent_project(doomed)
+check("a new project lands at the front of the recent list",
+      dbm.get_recent_projects()[0] == doomed, dbm.get_recent_projects())
+dbm.delete_project(doomed)
+check("deleting a project prunes its id from the recent list",
+      doomed not in dbm.get_recent_projects(), dbm.get_recent_projects())
+check("the recent list is not left holding a dead id",
+      all(dbm.get_project(pid) for pid in dbm.get_recent_projects()),
+      dbm.get_recent_projects())
+
+# A database written by the old code can still hold dead ids; reading it must
+# heal the stored value instead of letting tombstones eat the slots.
+dbm.set_setting("recent_projects", [9998, extra_ids[0], 9999])
+healed = dbm.get_recent_projects()
+check("dead ids are dropped when the list is read", healed == [extra_ids[0]],
+      healed)
+check("the healed list is written back",
+      dbm.get_setting("recent_projects", []) == [extra_ids[0]],
+      dbm.get_setting("recent_projects", []))
+
+# Only an actually empty database shows the placeholder.
+for project in dbm.get_all_projects():
+    dbm.delete_project(project['id'])
+window.loadRecentProjects()
+for _ in range(3):
+    app.processEvents()
 placeholder = window.recent_layout.itemAt(0).widget()
-check("an empty history shows the placeholder row",
+check("an empty database shows the placeholder row",
       window.recentProjectCount() == 0
       and isinstance(placeholder, QLabel)
       and placeholder.text() == "No recent projects",

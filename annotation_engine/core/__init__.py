@@ -25,6 +25,7 @@ from .database import (
     set_setting,
     add_recent_project,
     get_recent_projects,
+    get_projects_by_recency,
 )
 
 __all__ = [
@@ -51,4 +52,5 @@ __all__ = [
     'set_setting',
     'add_recent_project',
     'get_recent_projects',
+    'get_projects_by_recency',
 ]
