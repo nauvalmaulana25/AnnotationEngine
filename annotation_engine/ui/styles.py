@@ -182,10 +182,20 @@ QDockWidget::title {
     font-weight: 600;
     color: $text_primary;
 }
+/* The two title-bar buttons are icon-only.  Qt reserves ~19 px slots and
+   paints dock-title icons at 10 px, so 20 px hit areas with a 2 px gap fit
+   inside the panel and keep the icons as close together as the old layout;
+   24 px buttons had to sit 8 px apart to avoid overlapping. */
 QDockWidget::close-button, QDockWidget::float-button {
-    background: transparent; border: none; padding: 4px; border-radius: 4px;
+    background: transparent; border: none; border-radius: 4px;
+    min-width: 20px; min-height: 20px; padding: 0; top: 11px;
 }
+QDockWidget::close-button { right: 4px; }
+QDockWidget::float-button { right: 26px; }
 QDockWidget::close-button:hover, QDockWidget::float-button:hover { background-color: $bg_tertiary; }
+QDockWidget::close-button:pressed, QDockWidget::float-button:pressed {
+    background-color: $border;
+}
 
 /* ------------------------------------------------------------------- views */
 QListView, QTreeView {

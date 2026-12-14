@@ -75,6 +75,9 @@ MAIN_WINDOW_METHODS = [
     "_exportLocally",
     # grid bulk actions / filters
     "reassignSplitForImages", "deleteSelectedImages", "filterImagesByLabel",
+    # panel docks and their title-bar buttons
+    "toggleSidebar", "toggleLabelsPanel", "_addDockButtonHints",
+    "_refreshDockButtonHints", "_syncPanelToggles",
     # settings / lifecycle
     "showSettings", "applySettings", "restoreSettings", "saveSettings",
     "closeEvent",
@@ -95,6 +98,8 @@ check("MainWindow constructs", window is not None)
 check("MainWindow builds a canvas", window.canvas is not None)
 check("MainWindow builds a sidebar", window.sidebar is not None)
 check("MainWindow builds a toolbar", window.toolbar is not None)
+check("MainWindow builds both panel docks",
+      window.sidebar_dock is not None and window.label_dock is not None)
 check("MainWindow owns a job queue", window.job_queue is not None)
 window.close()
 

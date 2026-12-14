@@ -7,7 +7,7 @@ from typing import Optional, List
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QSplitter, QDockWidget, QToolBar,
     QMessageBox, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame,
-    QPushButton, QSizePolicy,
+    QPushButton, QSizePolicy, QAbstractButton,
 )
 from PySide6.QtCore import Qt, QSettings, Signal, QThread, QTimer
 from PySide6.QtGui import QAction, QIcon, QKeySequence
@@ -96,6 +96,7 @@ class MainWindow(
         self._auto_annotate_warmed: bool = False
         self._prewarm_thread: Optional[QThread] = None
         self._prewarm_worker = None
+        self._dock_panel_names: dict = {}
         
         # Autosave: every edit (including undo/redo) persists shortly after it
         # settles. A single-shot timer coalesces bursts, e.g. a delete that
@@ -113,6 +114,8 @@ class MainWindow(
         self.canvas: Optional[AnnotationCanvas] = None
         self.image_grid: Optional[ImageGridWidget] = None
         self.sidebar: Optional[SidebarWidget] = None
+        self.sidebar_dock: Optional[QDockWidget] = None
+        self.label_dock: Optional[QDockWidget] = None
         self.toolbar: Optional[AnnotationToolbar] = None
         self.status_bar: Optional[AnnotationStatusBar] = None
         self.zoom_widget: Optional[ZoomWidget] = None
@@ -211,33 +214,85 @@ class MainWindow(
         """Add the image-grid dock on the left."""
         # Left sidebar
         self.sidebar = SidebarWidget(self)
-        sidebar_dock = QDockWidget("Images", self)
-        sidebar_dock.setObjectName("images_dock")
-        sidebar_dock.setWidget(self.sidebar)
-        sidebar_dock.setFeatures(
+        self.sidebar_dock = QDockWidget("Images", self)
+        self.sidebar_dock.setObjectName("images_dock")
+        self.sidebar_dock.setWidget(self.sidebar)
+        self.sidebar_dock.setFeatures(
             QDockWidget.DockWidgetClosable | 
             QDockWidget.DockWidgetMovable |
             QDockWidget.DockWidgetFloatable
         )
-        sidebar_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
-        self.addDockWidget(Qt.LeftDockWidgetArea, sidebar_dock)
+        self.sidebar_dock.setAllowedAreas(
+            Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea
+        )
+        self.addDockWidget(Qt.LeftDockWidgetArea, self.sidebar_dock)
+        self._addDockButtonHints(
+            self.sidebar_dock, "Images", reopen_shortcut="Shift+S"
+        )
         
 
     def _buildLabelsDock(self):
         """Add the label-list dock on the right."""
         # Right sidebar
         self.label_list = LabelListWidget(self)
-        label_dock = QDockWidget("Labels", self)
-        label_dock.setObjectName("labels_dock")
-        label_dock.setWidget(self.label_list)
-        label_dock.setFeatures(
+        self.label_dock = QDockWidget("Labels", self)
+        self.label_dock.setObjectName("labels_dock")
+        self.label_dock.setWidget(self.label_list)
+        self.label_dock.setFeatures(
             QDockWidget.DockWidgetClosable | 
             QDockWidget.DockWidgetMovable |
             QDockWidget.DockWidgetFloatable
         )
-        label_dock.setAllowedAreas(Qt.RightDockWidgetArea)
-        self.addDockWidget(Qt.RightDockWidgetArea, label_dock)
+        self.label_dock.setAllowedAreas(Qt.RightDockWidgetArea)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.label_dock)
+        self._addDockButtonHints(
+            self.label_dock, "Labels", reopen_shortcut="Shift+L"
+        )
         
+
+    def _addDockButtonHints(self, dock: QDockWidget, panel_name: str,
+                            reopen_shortcut: str = ""):
+        """Describe a dock's title-bar buttons on hover.
+
+        Qt creates them icon-only and without a tooltip, so hovering explained
+        nothing.  The float button's label has to follow the panel's state,
+        because it either pops the panel out or puts it back into the window.
+        """
+        self._dock_panel_names[dock] = (panel_name, reopen_shortcut)
+        dock.topLevelChanged.connect(self._refreshDockButtonHints)
+        self._refreshDockButtonHints()
+
+    def _refreshDockButtonHints(self, *_args):
+        """(Re-)apply the dock buttons' tooltips and accessible names.
+
+        A theme change re-polishes the title bar and Qt resets the accessible
+        names it owns, so this runs again on every theme change as well as
+        when a panel floats or docks.
+        """
+        for dock, (panel_name, reopen_shortcut) in (
+            self._dock_panel_names.items()
+        ):
+            float_button = dock.findChild(
+                QAbstractButton, "qt_dockwidget_floatbutton"
+            )
+            close_button = dock.findChild(
+                QAbstractButton, "qt_dockwidget_closebutton"
+            )
+            if float_button is not None:
+                if dock.isFloating():
+                    tip = (f"Dock the {panel_name} panel back into the "
+                           f"main window")
+                else:
+                    tip = (f"Detach the {panel_name} panel into a "
+                           f"floating window")
+                float_button.setToolTip(tip)
+                float_button.setAccessibleName(tip)
+            if close_button is not None:
+                tip = f"Close the {panel_name} panel"
+                if reopen_shortcut:
+                    tip += f" (Ctrl+{reopen_shortcut} reopens it)"
+                close_button.setToolTip(tip)
+                close_button.setAccessibleName(tip)
 
     def _buildCanvasArea(self):
         """Add the scrollable canvas to the splitter."""
@@ -553,19 +608,24 @@ class MainWindow(
         # View menu
         view_menu = menubar.addMenu("&View")
         
-        toggle_sidebar = QAction("Toggle Sidebar", self)
-        toggle_sidebar.setShortcut(QKeySequence("Ctrl+Shift+S"))
-        toggle_sidebar.setCheckable(True)
-        toggle_sidebar.setChecked(True)
-        toggle_sidebar.toggled.connect(self.toggleSidebar)
-        view_menu.addAction(toggle_sidebar)
-        
-        toggle_labels = QAction("Toggle Labels Panel", self)
-        toggle_labels.setShortcut(QKeySequence("Ctrl+Shift+L"))
-        toggle_labels.setCheckable(True)
-        toggle_labels.setChecked(True)
-        toggle_labels.toggled.connect(self.toggleLabelsPanel)
-        view_menu.addAction(toggle_labels)
+        self.toggle_sidebar_action = QAction("Toggle Sidebar", self)
+        self.toggle_sidebar_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.toggle_sidebar_action.setCheckable(True)
+        self.toggle_sidebar_action.setChecked(True)
+        self.toggle_sidebar_action.toggled.connect(self.toggleSidebar)
+        view_menu.addAction(self.toggle_sidebar_action)
+
+        self.toggle_labels_action = QAction("Toggle Labels Panel", self)
+        self.toggle_labels_action.setShortcut(QKeySequence("Ctrl+Shift+L"))
+        self.toggle_labels_action.setCheckable(True)
+        self.toggle_labels_action.setChecked(True)
+        self.toggle_labels_action.toggled.connect(self.toggleLabelsPanel)
+        view_menu.addAction(self.toggle_labels_action)
+
+        # Closing a panel with its own X must not leave the menu claiming the
+        # panel is still open.
+        for dock in (self.sidebar_dock, self.label_dock):
+            dock.visibilityChanged.connect(self._syncPanelToggles)
         
         view_menu.addSeparator()
         
@@ -690,7 +750,8 @@ class MainWindow(
         """Refresh the parts that paint themselves instead of using QSS.
 
         Toolbar/sidebar icons are recoloured pixmaps and the image grid draws
-        its own tiles, so neither follows a stylesheet change on its own.
+        its own tiles, so neither follows a stylesheet change on its own.  The
+        re-polish also resets the dock title buttons' accessible names.
         """
         for widget, method in (
             (self.toolbar, "refreshIcons"),
@@ -701,19 +762,36 @@ class MainWindow(
             refresh = getattr(widget, method, None)
             if callable(refresh):
                 refresh()
+        self._refreshDockButtonHints()
     
     # View toggles
     def toggleSidebar(self, visible: bool):
-        for dock in self.findChildren(QDockWidget):
-            if dock.widget() == self.sidebar:
-                dock.setVisible(visible)
-                break
+        if self.sidebar_dock is not None:
+            self.sidebar_dock.setVisible(visible)
     
     def toggleLabelsPanel(self, visible: bool):
-        for dock in self.findChildren(QDockWidget):
-            if dock.widget() == self.label_list:
-                dock.setVisible(visible)
-                break
+        if self.label_dock is not None:
+            self.label_dock.setVisible(visible)
+
+    def _syncPanelToggles(self, *_args):
+        """Reflect the docks' real visibility in the View menu.
+
+        Closing a panel with its title-bar X never touches the menu action, so
+        without this the check mark kept claiming the panel was still open and
+        the first click on it appeared to do nothing.
+        """
+        for action, dock in (
+            (getattr(self, "toggle_sidebar_action", None), self.sidebar_dock),
+            (getattr(self, "toggle_labels_action", None), self.label_dock),
+        ):
+            if action is None or dock is None:
+                continue
+            visible = not dock.isHidden()
+            if action.isChecked() == visible:
+                continue
+            action.blockSignals(True)
+            action.setChecked(visible)
+            action.blockSignals(False)
     
     # About
     def showAbout(self):
@@ -757,6 +835,8 @@ class MainWindow(
 
         self._applyAutosaveInterval()
         self._applyThumbnailSize()
+        # restoreState may have hidden a panel; make the menu agree with it.
+        self._syncPanelToggles()
 
         if self.toolbar is not None:
             self.toolbar.setAutoSegment(
