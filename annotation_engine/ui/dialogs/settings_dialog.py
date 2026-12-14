@@ -4,14 +4,16 @@ AnnotationEngine Desktop - Settings Dialog
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QFormLayout, QLabel,
     QLineEdit, QPushButton, QComboBox, QSpinBox, QCheckBox,
-    QTabWidget, QWidget, QHBoxLayout, QFileDialog, QMessageBox
+    QTabWidget, QWidget, QHBoxLayout, QMessageBox
 )
-from PySide6.QtCore import Qt
 
 from PySide6.QtCore import QSettings
 
 from annotation_engine.core.database import (
     clean_database, get_setting, set_setting,
+)
+from annotation_engine.config import (
+    DEFAULT_IMPORT_SPLIT, DEFAULT_THUMBNAIL_SIZE, THUMBNAIL_SIZE_PRESETS,
 )
 from annotation_engine.utils.encryption import EncryptionManager
 from annotation_engine.ui.theme import (
@@ -52,6 +54,23 @@ class SettingsDialog(QDialog):
         self.auto_save.setValue(30)
         self.auto_save.setSuffix(" seconds (0 = disabled)")
         general_layout.addRow("Auto-save interval:", self.auto_save)
+        
+        self.thumbnail_size = QComboBox()
+        for size in THUMBNAIL_SIZE_PRESETS:
+            self.thumbnail_size.addItem(f"{size} px", size)
+        self.thumbnail_size.setToolTip(
+            "Edge length of the image-grid thumbnails."
+        )
+        general_layout.addRow("Thumbnail size:", self.thumbnail_size)
+        
+        self.default_split = QComboBox()
+        self.default_split.addItem("Unassigned", None)
+        for split in ("train", "val", "test"):
+            self.default_split.addItem(split, split)
+        self.default_split.setToolTip(
+            "Split pre-selected in the Import Images dialog."
+        )
+        general_layout.addRow("Default import split:", self.default_split)
         
         tabs.addTab(general, "General")
         
@@ -142,6 +161,24 @@ class SettingsDialog(QDialog):
         self.theme_combo.setCurrentIndex(index if index >= 0 else 0)
         self.auto_save.setValue(settings.value("auto_save", 30, type=int))
         
+        try:
+            size = int(
+                settings.value("thumbnail_size", DEFAULT_THUMBNAIL_SIZE)
+            )
+        except (TypeError, ValueError):
+            size = DEFAULT_THUMBNAIL_SIZE
+        index = self.thumbnail_size.findData(size)
+        self.thumbnail_size.setCurrentIndex(
+            index if index >= 0
+            else self.thumbnail_size.findData(DEFAULT_THUMBNAIL_SIZE)
+        )
+        
+        stored_split = (
+            settings.value("default_split", "") or DEFAULT_IMPORT_SPLIT
+        )
+        index = self.default_split.findData(stored_split or None)
+        self.default_split.setCurrentIndex(index if index >= 0 else 0)
+        
         # Models directory
         from annotation_engine.config import MODELS_DIR
         self.models_dir.setText(str(MODELS_DIR))
@@ -158,6 +195,10 @@ class SettingsDialog(QDialog):
         # there is no editor to call applySettings().
         ThemeManager.instance().apply(self.selectedTheme())
         settings.setValue("auto_save", self.auto_save.value())
+        settings.setValue("thumbnail_size", self.thumbnail_size.currentData())
+        settings.setValue(
+            "default_split", self.default_split.currentData() or ""
+        )
         
         # Hugging Face API key (stored encrypted)
         key = self.hf_api_key.text().strip()

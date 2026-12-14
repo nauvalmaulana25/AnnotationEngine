@@ -244,6 +244,82 @@ if emitted:
           and "split_distribution" in payload)
 remote_dialog.close()
 
+# ------------------------------------------- local export runs as a job
+import types
+from annotation_engine.ui.main_window_mixins.export import ExportMixin
+
+
+class _LocalExportHarness(ExportMixin):
+    """Minimal host for ``_exportLocally``: runs the worker inline but records
+    that it was dispatched through the background-job queue."""
+
+    def __init__(self, project_id):
+        self.current_project_id = project_id
+        self.jobs = []
+        self.messages = []
+        self.status_bar = types.SimpleNamespace(
+            showMessage=lambda text, timeout=0: self.messages.append(text)
+        )
+
+    def _exportImageResolver(self, project_id):
+        return lambda image: None
+
+    def _runBackgroundJob(self, job_type, worker, on_done, on_error, *,
+                          title):
+        self.jobs.append((job_type, title))
+        on_done(worker(progress_callback=lambda percent, message: None))
+        return "job-1"
+
+
+finished = []
+
+
+class _FakeDialog:
+    def finishExport(self, ok, message, output_dir=""):
+        finished.append((ok, message, output_dir))
+
+
+harness = _LocalExportHarness(pid2)
+out_local = TMP / "out_local"
+harness._exportLocally(
+    {
+        'want_yolo': True, 'want_labelme': True, 'use_split': False,
+        'split_distribution': {'train': 1.0, 'val': 0.0, 'test': 0.0},
+        'include_bboxes': True, 'include_obb': True,
+        'include_polygons': True, 'include_keypoints': True,
+        'output_dir': str(out_local),
+    },
+    _FakeDialog(),
+)
+check("local export is queued as a background job",
+      bool(harness.jobs) and harness.jobs[0][0] == "export", harness.jobs)
+check("local export writes yolo labels",
+      (out_local / "yolo" / "labels").is_dir(), out_local)
+check("local export writes labelme labels",
+      (out_local / "labelme" / "labels").is_dir(), out_local)
+check("local export reports success with output dir",
+      bool(finished) and finished[0][0] and finished[0][2] == str(out_local),
+      finished)
+
+# The dialog emits a request instead of exporting inline.
+local_request = []
+local_dialog = ExportDialog(project_id=pid2)
+local_dialog.exportToLocalRequested.connect(local_request.append)
+local_dialog.doExport()
+check("local dialog emits an export request", len(local_request) == 1,
+      local_request)
+if local_request:
+    request = local_request[0]
+    check("local request carries an output dir", bool(request.get("output_dir")),
+          request)
+    check("local request carries format flags",
+          "want_yolo" in request and "want_labelme" in request, request)
+    check("local request writes nothing synchronously",
+          not (Path(request["output_dir"]) / "yolo").exists()
+          and not (Path(request["output_dir"]) / "labelme").exists(),
+          request["output_dir"])
+local_dialog.close()
+
 print()
 if failures:
     print(f"FINAL_EXPORT_FAILED: {failures}")

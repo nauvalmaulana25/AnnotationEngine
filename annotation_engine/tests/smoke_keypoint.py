@@ -439,10 +439,10 @@ check("a square outline falls back to the image axes",
 # ------------------------------------------------------- dialog
 from annotation_engine.ui.dialogs import auto_annotate as aa
 
-real_list = aa.list_yoloe_models
-real_status = aa.yoloe_model_status
-aa.list_yoloe_models = lambda: ["/tmp/fake-yoloe.pt"]
-aa.yoloe_model_status = lambda path: {
+real_list = aa.keypoints_tab.list_yoloe_models
+real_status = aa.keypoints_tab.yoloe_model_status
+aa.keypoints_tab.list_yoloe_models = lambda: ["/tmp/fake-yoloe.pt"]
+aa.keypoints_tab.yoloe_model_status = lambda path: {
     "path": Path(path), "present": True, "size": 1, "expected_size": 1,
 }
 
@@ -656,8 +656,8 @@ dialog.keypoint_method.setCurrentIndex(
 check("centroid method needs no reference keypoints",
       dialog.keypoint_btn.isEnabled())
 dialog.close()
-aa.list_yoloe_models = real_list
-aa.yoloe_model_status = real_status
+aa.keypoints_tab.list_yoloe_models = real_list
+aa.keypoints_tab.yoloe_model_status = real_status
 
 # ------------------------------------------------------- canvas rendering
 # The database row is not enough: the point has to paint. Render the canvas

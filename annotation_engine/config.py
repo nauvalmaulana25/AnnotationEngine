@@ -35,10 +35,13 @@ SSH_CACHE_DIR = APP_DATA_DIR / 'ssh_cache'
 # removed when its project closes. This is a cache, not a backup: the bytes in
 # the database remain the only copy.
 DB_IMAGE_CACHE_DIR = APP_DATA_DIR / 'db_image_cache'
+# Pre-scaled grid thumbnails, keyed by image id and a content fingerprint, so
+# reopening a project paints the grid without decoding every image again.
+THUMBNAIL_CACHE_DIR = APP_DATA_DIR / 'thumbnail_cache'
 
 # Ensure directories exist
 for d in [APP_DATA_DIR, MODELS_DIR, PROJECTS_DIR, LOGS_DIR, SSH_CACHE_DIR,
-          DB_IMAGE_CACHE_DIR]:
+          DB_IMAGE_CACHE_DIR, THUMBNAIL_CACHE_DIR]:
     d.mkdir(parents=True, exist_ok=True)
 
 
@@ -90,6 +93,12 @@ DEFAULT_SETTINGS = {
     'auto_save_interval': 30,  # seconds
     'max_recent_projects': 10,
 }
+
+# Grid thumbnail edge lengths offered in Settings (square tiles).
+THUMBNAIL_SIZE_PRESETS = (120, 180, 256)
+DEFAULT_THUMBNAIL_SIZE = 180
+# Dataset split applied to newly imported images by default.
+DEFAULT_IMPORT_SPLIT = None  # None = unassigned; otherwise train/val/test
 
 # Color palette for annotations (Tailwind-inspired)
 COLORS = {

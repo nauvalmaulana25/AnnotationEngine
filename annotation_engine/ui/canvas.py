@@ -1,6 +1,7 @@
 """
 AnnotationEngine Desktop - Custom Annotation Canvas (extends LabelMe Canvas)
 """
+import logging
 import os
 import typing
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -14,6 +15,8 @@ from PySide6.QtWidgets import QInputDialog, QMenu
 from annotation_engine.config import ANNOTATION_COLORS, ANNOTATION_SETTINGS
 from annotation_engine.services.obb_refine import rotate_obb_points
 from annotation_engine.ui.colors import resolve_label_color
+
+logger = logging.getLogger(__name__)
 
 # Import LabelMe components. LabelMe >= 7 uses the private package layout and a
 # numpy based Shape model; the fallback keeps old (vendored) LabelMe working.
@@ -832,18 +835,18 @@ class AnnotationCanvas(LabelMeCanvas):
     def loadImage(self, image_path: str) -> bool:
         """Load image from file path."""
         if not os.path.exists(image_path):
-            print(f"[Canvas] Image not found: {image_path}")
+            logger.warning("Image not found: %s", image_path)
             return False
 
         pixmap = QPixmap(image_path)
         if pixmap.isNull():
-            print(f"[Canvas] Failed to load pixmap: {image_path}")
+            logger.warning("Failed to load pixmap: %s", image_path)
             return False
 
         try:
             self.load_pixmap(pixmap=pixmap)
         except (AttributeError, TypeError) as e:
-            print(f"[Canvas] load_pixmap error: {e}")
+            logger.error("load_pixmap failed for %s: %s", image_path, e)
             return False
 
         self._shape_count = len(self.shapes)
@@ -1240,7 +1243,7 @@ class AnnotationCanvas(LabelMeCanvas):
             try:
                 shapes.append(self._dictToShape(shape_data))
             except Exception as e:
-                print(f"[Canvas] Failed to load shape: {e}")
+                logger.warning("Failed to load shape: %s", e)
 
         try:
             self.load_shapes(shapes=shapes, replace=True)
@@ -1269,7 +1272,7 @@ class AnnotationCanvas(LabelMeCanvas):
             try:
                 new_shapes.append(self._dictToShape(shape_data))
             except Exception as e:
-                print(f"[Canvas] Failed to append shape: {e}")
+                logger.warning("Failed to append shape: %s", e)
         if not new_shapes:
             return 0
         self._commitShapes(list(self.shapes) + new_shapes, select=new_shapes)
@@ -1286,7 +1289,7 @@ class AnnotationCanvas(LabelMeCanvas):
             try:
                 shapes.append(self._dictToShape(shape_data))
             except Exception as e:
-                print(f"[Canvas] Failed to apply shape: {e}")
+                logger.warning("Failed to apply shape: %s", e)
         self._commitShapes(shapes, select=[])
         return len(shapes)
 
@@ -1437,7 +1440,9 @@ class AnnotationCanvas(LabelMeCanvas):
         """Undo the last shape change."""
         if not self._undo_stack:
             return False
-        self._redo_stack.append(self._snapshot())
+        # _last_snapshot is already an independent deep copy of the current
+        # state, so it can serve as the redo target without a second copy.
+        self._redo_stack.append(self._last_snapshot)
         if len(self._redo_stack) > self._history_limit:
             self._redo_stack.pop(0)
         state = self._undo_stack.pop()
@@ -1450,7 +1455,8 @@ class AnnotationCanvas(LabelMeCanvas):
         """Redo the last undone shape change."""
         if not self._redo_stack:
             return False
-        self._undo_stack.append(self._snapshot())
+        # As in undo(): reuse the existing snapshot instead of copying again.
+        self._undo_stack.append(self._last_snapshot)
         if len(self._undo_stack) > self._history_limit:
             self._undo_stack.pop(0)
         state = self._redo_stack.pop()

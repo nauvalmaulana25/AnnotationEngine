@@ -1,7 +1,6 @@
 """
 AnnotationEngine Desktop - Import Images Dialog
 """
-import os
 import shutil
 from pathlib import Path
 from typing import List, Optional
@@ -11,7 +10,7 @@ from PySide6.QtWidgets import (
     QPushButton, QFileDialog, QComboBox, QCheckBox, QListWidget,
     QMessageBox, QFormLayout
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings
 
 from annotation_engine.config import SUPPORTED_IMAGE_FORMATS
 from annotation_engine.core.database import (
@@ -76,6 +75,14 @@ class ImportImagesDialog(QDialog):
         self.split_combo.addItem("train", "train")
         self.split_combo.addItem("val", "val")
         self.split_combo.addItem("test", "test")
+        # Seed from Settings; the stored value is "" for "unassigned".
+        try:
+            default_split = QSettings().value("default_split", "")
+        except Exception:
+            default_split = ""
+        index = self.split_combo.findData(default_split or None)
+        if index >= 0:
+            self.split_combo.setCurrentIndex(index)
         options_layout.addRow("Default Split:", self.split_combo)
         
         self.recursive_check = QCheckBox("Include subfolders (for folder import)")

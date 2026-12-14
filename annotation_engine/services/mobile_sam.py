@@ -457,7 +457,7 @@ class MobileSAMService:
             try:
                 results[image_path] = self.segment(image_path, boxes)
             except Exception as exc:
-                print(f"Error segmenting {image_path}: {exc}")
+                logger.warning("Error segmenting %s: %s", image_path, exc)
                 results[image_path] = []
 
         _report(progress_callback, 100, f"Completed {total} image(s)")

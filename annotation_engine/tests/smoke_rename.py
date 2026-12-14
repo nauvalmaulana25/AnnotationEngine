@@ -104,6 +104,7 @@ check("only selected shape renamed",
 
 # ------------------------------------------------- window-level rename flows
 import annotation_engine.ui.main_window as mw
+import annotation_engine.ui.main_window_mixins.labels as mw_labels
 mw.MainWindow.showWelcomeDialog = lambda self: None
 
 project_id = dbm.create_project("Smoke2", TMP / "projects")
@@ -151,7 +152,7 @@ class FakeDialog:
 
 
 # Sidebar rename, project scope, merging into an existing label.
-mw.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="dog", scope="project")
+mw_labels.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="dog", scope="project")
 window.onLabelRename("cat")
 check("merge removed old label row", "cat" not in window.label_list.getLabels(),
       window.label_list.getLabels())
@@ -179,7 +180,7 @@ window.canvas.loadShapes([
     {"label": "dog", "points": [[0, 0], [10, 10]], "shape_type": "rectangle"},
     {"label": "cat", "points": [[5, 5], [9, 9]], "shape_type": "rectangle"},
 ])
-mw.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="lion", scope="project")
+mw_labels.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="lion", scope="project")
 window.onLabelRename("cat")
 check("rename preserves color",
       window.label_list.labelColor("lion") == "#111111",
@@ -196,7 +197,7 @@ window.current_image_id = img_id
 window.canvas.loadShapes([
     {"label": "lion", "points": [[0, 0], [10, 10]], "shape_type": "rectangle"},
 ])
-mw.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="tiger", scope="image")
+mw_labels.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="tiger", scope="image")
 window.onLabelRename("lion")
 check("image scope updates canvas",
       [s.label for s in window.canvas.shapes] == ["tiger"],
@@ -251,7 +252,7 @@ window.canvas.loadShapes([
 ])
 window._label_counts = {}
 window.syncLabelsFromShapes()
-mw.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="bull", scope="image")
+mw_labels.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="bull", scope="image")
 window.onInstanceRename(0)
 check("layer rename touches one shape only",
       [s.label for s in window.canvas.shapes] == ["bull", "cow"],
@@ -261,7 +262,7 @@ check("layer rename leaves the category for its sibling",
       window.label_list.getLabels())
 
 # Renaming the last sibling merges into the existing label.
-mw.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="bull", scope="image")
+mw_labels.RenameLabelDialog = lambda *a, **k: FakeDialog(new_label="bull", scope="image")
 window.onInstanceRename(1)
 check("layer rename merges into an existing label",
       [s.label for s in window.canvas.shapes] == ["bull", "bull"],

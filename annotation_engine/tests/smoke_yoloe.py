@@ -435,14 +435,14 @@ finally:
 from annotation_engine.ui.dialogs import auto_annotate as aa
 
 # Keep the test independent of whatever checkpoints happen to be installed.
-real_list = aa.list_yoloe_models
-real_model_status = aa.yoloe_model_status
-real_encoder_status = aa.yoloe_text_encoder_status
-aa.list_yoloe_models = lambda: []
-aa.yoloe_model_status = lambda path: {
+real_list = aa.yoloe_tab.list_yoloe_models
+real_model_status = aa.yoloe_tab.yoloe_model_status
+real_encoder_status = aa.yoloe_tab.yoloe_text_encoder_status
+aa.yoloe_tab.list_yoloe_models = lambda: []
+aa.yoloe_tab.yoloe_model_status = lambda path: {
     "path": Path(path), "present": False, "size": 0, "expected_size": None,
 }
-aa.yoloe_text_encoder_status = lambda variant: {
+aa.yoloe_tab.yoloe_text_encoder_status = lambda variant: {
     "path": Path("/tmp/mobileclip2_b.ts"), "present": False, "size": 0,
     "expected_size": 253_794_476, "variant": variant,
 }
@@ -467,11 +467,11 @@ check("output defaults to polygons",
 dialog.close()
 
 # Ready state is driven by the two model checks.
-aa.yoloe_model_status = lambda path: {
+aa.yoloe_tab.yoloe_model_status = lambda path: {
     "path": Path(path), "present": True, "size": 11_710_443,
     "expected_size": 11_710_443,
 }
-aa.yoloe_text_encoder_status = lambda variant: {
+aa.yoloe_tab.yoloe_text_encoder_status = lambda variant: {
     "path": Path("/tmp/mobileclip2_b.ts"), "present": True,
     "size": 253_794_476, "expected_size": 253_794_476,
     "variant": variant,
@@ -576,9 +576,9 @@ check("YOLO-E visual mode accepts several references",
 dialog3.close()
 QSettings().remove("auto_annotate/yoloe_references/7")
 
-aa.list_yoloe_models = real_list
-aa.yoloe_model_status = real_model_status
-aa.yoloe_text_encoder_status = real_encoder_status
+aa.yoloe_tab.list_yoloe_models = real_list
+aa.yoloe_tab.yoloe_model_status = real_model_status
+aa.yoloe_tab.yoloe_text_encoder_status = real_encoder_status
 
 
 # ------------------------------------------------------- window integration

@@ -3,6 +3,7 @@ AnnotationEngine Desktop - Sidebar Widget (Image Grid)
 """
 import os
 import math
+from collections import OrderedDict
 from pathlib import Path
 from typing import List, Dict, Optional
 
@@ -21,9 +22,15 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QStyle
 
-from annotation_engine.config import SUPPORTED_IMAGE_FORMATS, COLORS
+from annotation_engine.config import (
+    SUPPORTED_IMAGE_FORMATS, COLORS, THUMBNAIL_SIZE_PRESETS,
+    DEFAULT_THUMBNAIL_SIZE,
+)
 from annotation_engine.core.database import get_project
 from annotation_engine.core.image_store import is_db_image, read_image_bytes
+from annotation_engine.services.thumbnail_cache import (
+    load_thumb_pixmap, purge_thumbnails, thumb_cache_path,
+)
 from annotation_engine.ui.colors import resolve_label_color
 from annotation_engine.ui.icons import themed_icon
 from annotation_engine.ui.theme import Theme, current_theme
@@ -47,12 +54,20 @@ SHAPE_TYPE_FILTERS = (
 class ImageGridModel(QAbstractListModel):
     """Model for image grid with thumbnails."""
     
+    # Cap on cached pixmaps so a long session across many projects does not
+    # accumulate unbounded memory. Entries beyond this are evicted LRU-style.
+    CACHE_LIMIT = 256
+    
     def __init__(self, images: List[Dict] = None, parent=None):
         super().__init__(parent)
         self.images = images or []
-        self.thumbnails = {}  # Cache for base thumbnails (no overlays)
-        self.overlays = {}    # Cache for overlay-composited thumbnails
-        self.thumbnail_size = QSize(180, 180)
+        # OrderedDict as an LRU: get/put move the key to the end, eviction pops
+        # from the front.
+        self.thumbnails = OrderedDict()  # Cache for base thumbnails
+        self.overlays = OrderedDict()    # Cache for overlay-composited thumbnails
+        self.thumbnail_size = QSize(
+            DEFAULT_THUMBNAIL_SIZE, DEFAULT_THUMBNAIL_SIZE
+        )
         # Label overlay state, fed by the main window.
         self.annotations: Dict[int, List[dict]] = {}
         self.label_colors: Dict[str, str] = {}
@@ -66,6 +81,40 @@ class ImageGridModel(QAbstractListModel):
         # Optional callback(image) -> bool, used to enqueue a background fetch
         # so painting never blocks on network I/O.
         self.prefetch_request = None
+        # Optional callback(image, QSize) -> bool, used to enqueue a background
+        # decode for local/DB images so paint never loads/scales on the UI thread.
+        self.thumbnail_request = None
+        # Image ids whose decode already failed; don't retry them every repaint.
+        self._thumb_failures: set = set()
+        # Project rows keyed by id, so paint does not issue a SQLite query per
+        # tile. All images in one grid belong to one project.
+        self._project_cache: Dict[int, dict] = {}
+
+    def _projectFor(self, image: Dict) -> Optional[dict]:
+        """Return the image's project row, memoised across paints."""
+        project_id = image.get('project_id')
+        if project_id is None:
+            return None
+        cached = self._project_cache.get(project_id)
+        if cached is None:
+            cached = get_project(project_id)
+            if cached is not None:
+                self._project_cache[project_id] = cached
+        return cached
+
+    def _cacheGet(self, cache: "OrderedDict", key):
+        """LRU lookup: return the value and mark it most-recently used."""
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+    def _cachePut(self, cache: "OrderedDict", key, value):
+        """LRU insert: store the value and evict the oldest beyond the cap."""
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > self.CACHE_LIMIT:
+            cache.popitem(last=False)
     
     def rowCount(self, parent=QModelIndex()) -> int:
         return len(self.images)
@@ -121,6 +170,10 @@ class ImageGridModel(QAbstractListModel):
         self.images = images
         self.thumbnails.clear()
         self.overlays.clear()
+        self._thumb_failures.clear()
+        # Project rows can change between loads (e.g. backup toggle), so drop
+        # the memoised copies.
+        self._project_cache.clear()
         self.endResetModel()
 
     def setAnnotationData(
@@ -164,6 +217,25 @@ class ImageGridModel(QAbstractListModel):
                 [Qt.UserRole + 2],
             )
 
+    def updateImageField(self, image_ids, field: str, value):
+        """Set one field on the matching image rows and repaint just those.
+
+        Used for cheap in-place edits (e.g. a split change) that must not reset
+        the model, which would drop the selection and the thumbnail caches.
+        """
+        wanted = {int(image_id) for image_id in image_ids or []}
+        if not wanted:
+            return 0
+        changed = 0
+        for row, image in enumerate(self.images):
+            if image.get('id') not in wanted:
+                continue
+            image[field] = value
+            idx = self.index(row, 0)
+            self.dataChanged.emit(idx, idx, [Qt.UserRole])
+            changed += 1
+        return changed
+
     def invalidateOverlay(self, image_id: int):
         """Drop a single image's cached overlay so it is recomposed next paint."""
         self.overlays.pop(image_id, None)
@@ -172,21 +244,42 @@ class ImageGridModel(QAbstractListModel):
         """Drop a single image's cached thumbnail (e.g. after a remote fetch)."""
         self.thumbnails.pop(image_id, None)
         self.overlays.pop(image_id, None)
+        self._thumb_failures.discard(image_id)
+        # The fetched bytes have a different fingerprint, so the old on-disk
+        # entry is now orphaned; drop it rather than leave it to the size cap.
+        purge_thumbnails(image_id=image_id)
 
     def getThumbnail(self, image: Dict) -> Optional[QPixmap]:
         """Get or create the base (unannotated) thumbnail for an image."""
         image_id = image['id']
-        if image_id in self.thumbnails:
-            return self.thumbnails[image_id]
+        cached = self._cacheGet(self.thumbnails, image_id)
+        if cached is not None:
+            return cached
         
         # Generate thumbnail path
-        project = get_project(image['project_id']) if 'project_id' in image else None
+        project = self._projectFor(image)
         if not project:
             return None
+
+        # A disk hit skips the decode entirely. When a background loader is
+        # wired the worker repeats this check on its own thread, keeping I/O
+        # off the UI thread; without one, check inline so pre-wiring paints
+        # and tests still benefit from the persisted thumbnail.
+        if self.thumbnail_request is None:
+            hit = load_thumb_pixmap(
+                thumb_cache_path(image, project, self.thumbnail_size)
+            )
+            if hit is not None:
+                self._cachePut(self.thumbnails, image_id, hit)
+                return hit
 
         # Database-backed images decode straight from their blob: no file
         # exists to load, and materialising one per tile would churn the cache.
         if is_db_image(image):
+            # Decode off the UI thread when a loader is wired; paint shows a
+            # placeholder until the scaled image lands.
+            if self._enqueueDecode(image):
+                return None
             data = read_image_bytes(image, project)
             if data:
                 pixmap = QPixmap()
@@ -196,7 +289,7 @@ class ImageGridModel(QAbstractListModel):
                         Qt.KeepAspectRatio,
                         Qt.SmoothTransformation
                     )
-                    self.thumbnails[image_id] = thumb
+                    self._cachePut(self.thumbnails, image_id, thumb)
                     return thumb
             return None
 
@@ -222,6 +315,9 @@ class ImageGridModel(QAbstractListModel):
                     image_path = fetched
         
         if os.path.exists(image_path):
+            # Decode off the UI thread when a loader is wired.
+            if self._enqueueDecode(image):
+                return None
             pixmap = QPixmap(image_path)
             if not pixmap.isNull():
                 thumb = pixmap.scaled(
@@ -229,10 +325,48 @@ class ImageGridModel(QAbstractListModel):
                     Qt.KeepAspectRatio, 
                     Qt.SmoothTransformation
                 )
-                self.thumbnails[image_id] = thumb
+                self._cachePut(self.thumbnails, image_id, thumb)
                 return thumb
         
         return None
+
+    def _enqueueDecode(self, image: Dict) -> bool:
+        """Ask the background loader to decode this thumbnail.
+
+        Returns True when a request was queued (the caller should paint a
+        placeholder), False when no loader is wired or the image already
+        failed and inline decoding should proceed.
+        """
+        if self.thumbnail_request is None:
+            return False
+        image_id = image['id']
+        if image_id in self._thumb_failures:
+            return False
+        try:
+            self.thumbnail_request(image, self.thumbnail_size)
+        except Exception:
+            return False
+        return True
+
+    def setDecodedThumbnail(self, image_id: int, pixmap: QPixmap):
+        """Store a background-decoded thumbnail and repaint that row."""
+        self._thumb_failures.discard(image_id)
+        self._cachePut(self.thumbnails, image_id, pixmap)
+        self.overlays.pop(image_id, None)
+        self._emitThumbnailChanged(image_id)
+
+    def markThumbnailFailed(self, image_id: int):
+        """Remember a decode failure so paint stops retrying it."""
+        self._thumb_failures.add(image_id)
+        self._emitThumbnailChanged(image_id)
+
+    def _emitThumbnailChanged(self, image_id: int):
+        """Emit dataChanged for the row holding ``image_id``."""
+        for row, image in enumerate(self.images):
+            if image.get('id') == image_id:
+                idx = self.index(row, 0)
+                self.dataChanged.emit(idx, idx, [Qt.DecorationRole])
+                return
 
     def setImageFetcher(self, fetcher):
         """Set a callback(image) -> local path for on-demand (SSH) images."""
@@ -242,11 +376,16 @@ class ImageGridModel(QAbstractListModel):
         """Set a callback(image) -> bool that enqueues a background fetch."""
         self.prefetch_request = request
 
+    def setThumbnailRequest(self, request):
+        """Set a callback(image, QSize) -> bool that enqueues a decode."""
+        self.thumbnail_request = request
+
     def getOverlayThumbnail(self, image: Dict) -> Optional[QPixmap]:
         """Return the thumbnail with saved annotation shapes drawn on top."""
         image_id = image['id']
-        if image_id in self.overlays:
-            return self.overlays[image_id]
+        cached = self._cacheGet(self.overlays, image_id)
+        if cached is not None:
+            return cached
 
         base = self.getThumbnail(image)
         if base is None:
@@ -254,7 +393,7 @@ class ImageGridModel(QAbstractListModel):
 
         shapes = self.annotations.get(image_id) or []
         composed = self._composeOverlay(base, shapes, image)
-        self.overlays[image_id] = composed
+        self._cachePut(self.overlays, image_id, composed)
         return composed
 
     def _composeOverlay(self, base: QPixmap, shapes: List[dict], image: Dict) -> QPixmap:
@@ -465,7 +604,7 @@ class ImageThumbnailDelegate(QStyledItemDelegate):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.thumb_size = 180
+        self.thumb_size = DEFAULT_THUMBNAIL_SIZE
         self.padding = 8
         # The delegate paints its own tile, so it cannot rely on the
         # stylesheet.  It reads tokens from the active theme instead of the
@@ -584,6 +723,7 @@ class ImageListDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self.row_height = 26
         self.padding = 6
+        self.theme: Theme = current_theme()
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex):
         image = index.data(Qt.UserRole)
@@ -788,6 +928,9 @@ class ImageGridWidget(QWidget):
     imageSelected = Signal(int)          # image_id
     imageDoubleClicked = Signal(int)     # image_id
     selectionChanged = Signal(list)      # list of selected image_ids
+    # Bulk actions requested from the grid's context menu.
+    splitReassignRequested = Signal(list, object)   # image_ids, split|None
+    deleteImagesRequested = Signal(list)            # image_ids
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -919,6 +1062,11 @@ class ImageGridWidget(QWidget):
         self.grid_delegate = ImageThumbnailDelegate()
         self.list_delegate = ImageListDelegate()
         self.list_view.setItemDelegate(self.grid_delegate)
+        # Right-click actions for the selected images (split / delete).
+        self.list_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_view.customContextMenuRequested.connect(
+            self._showContextMenu
+        )
         
         # Model
         self.model = ImageGridModel()
@@ -966,6 +1114,44 @@ class ImageGridWidget(QWidget):
         """Set a background prefetch callback so painting never blocks."""
         self.model.setPrefetchRequest(request)
 
+    def setThumbnailRequest(self, request):
+        """Set a background decode callback for local/DB thumbnails."""
+        self.model.setThumbnailRequest(request)
+
+    def setThumbnailSize(self, size: int):
+        """Resize grid tiles and drop cached pixmaps so they rebuild.
+
+        The size is part of the on-disk cache key, so a change simply misses
+        the old entries instead of painting mismatched pixmaps.
+        """
+        size = int(size)
+        if size not in THUMBNAIL_SIZE_PRESETS:
+            size = DEFAULT_THUMBNAIL_SIZE
+        if (self.model.thumbnail_size.width() == size
+                and self.grid_delegate.thumb_size == size):
+            return
+        self.model.thumbnail_size = QSize(size, size)
+        self.grid_delegate.thumb_size = size
+        self.model.thumbnails.clear()
+        self.model.overlays.clear()
+        self.model._thumb_failures.clear()
+        # The delegate's sizeHint changed, so the view must lay its tiles out
+        # again rather than keep the old grid metrics. Reset drops the current
+        # index, so restore the open image afterwards.
+        current = self._current_image_id
+        self.list_view.reset()
+        if current is not None:
+            self.revealImage(current)
+        self.list_view.viewport().update()
+
+    def onThumbnailDecoded(self, image_id: int, pixmap):
+        """Store a background-decoded thumbnail and repaint its row."""
+        self.model.setDecodedThumbnail(image_id, pixmap)
+
+    def onThumbnailDecodeFailed(self, image_id: int):
+        """Mark a failed decode so the grid stops retrying it."""
+        self.model.markThumbnailFailed(image_id)
+
     def invalidateThumbnail(self, image_id: int):
         """Drop a cached thumbnail and repaint that row (after a fetch)."""
         self.model.invalidateThumbnail(image_id)
@@ -1000,14 +1186,33 @@ class ImageGridWidget(QWidget):
             self.revealImage(self._current_image_id)
         self.list_view.viewport().update()
 
+    def _labelImageCounts(self) -> Dict[str, int]:
+        """Images containing at least one shape of each label.
+
+        Computed once per filter refresh so the dropdown can show ``car (3)``
+        without a per-row scan.
+        """
+        counts: Dict[str, int] = {}
+        for shapes in self.model.annotations.values():
+            seen = set()
+            for shape in shapes or []:
+                label = (shape or {}).get('label') or ''
+                if label and label not in seen:
+                    seen.add(label)
+                    counts[label] = counts.get(label, 0) + 1
+        return counts
+
     def _refreshFilterCombos(self):
         """Populate the per-label filter and gate both dependent combos."""
         current = self.label_filter.currentData()
+        counts = self._labelImageCounts()
         self.label_filter.blockSignals(True)
         self.label_filter.clear()
         self.label_filter.addItem("Any label", None)
         for label in sorted(self.model.label_colors.keys()):
-            self.label_filter.addItem(label, label)
+            count = counts.get(label, 0)
+            text = f"{label} ({count})" if count else label
+            self.label_filter.addItem(text, label)
         if current is not None:
             index = self.label_filter.findData(current)
             if index >= 0:
@@ -1024,6 +1229,27 @@ class ImageGridWidget(QWidget):
             self.shape_filter.blockSignals(True)
             self.shape_filter.setCurrentIndex(0)
             self.shape_filter.blockSignals(False)
+
+    def applyLabelDuplicateFilter(self, label: str, minimum: int = 2):
+        """Drive the sidebar to "images with ≥N of this label"."""
+        if not label:
+            return
+        minimum = max(2, int(minimum))
+        self.annotation_filter.blockSignals(True)
+        self.annotation_filter.setCurrentIndex(
+            self.annotation_filter.findData("duplicate")
+        )
+        self.annotation_filter.blockSignals(False)
+        self.duplicate_threshold.blockSignals(True)
+        self.duplicate_threshold.setValue(minimum)
+        self.duplicate_threshold.blockSignals(False)
+        self._refreshFilterCombos()
+        self.label_filter.blockSignals(True)
+        self.label_filter.setCurrentIndex(self.label_filter.findData(label))
+        self.label_filter.blockSignals(False)
+        self.proxy_model.setDuplicateThreshold(minimum)
+        self.filterImages()
+        self.list_view.setFocus()
 
     def _onAnnotationFilterChanged(self, *args):
         """Gate the dependent combos for the new category, then re-filter."""
@@ -1167,6 +1393,55 @@ class ImageGridWidget(QWidget):
             if image:
                 image_ids.append(image['id'])
         return image_ids
+
+    def _contextTargets(self, index: QModelIndex) -> List[int]:
+        """Image ids a context-menu action should apply to.
+
+        The grid selection when the clicked row is part of it, otherwise just
+        the clicked image, so right-clicking an unselected tile acts on it.
+        """
+        proxy_idx = self.proxy_model.mapToSource(index)
+        image = self.model.getImage(proxy_idx.row())
+        if not image:
+            return []
+        selected = self.getSelectedImageIds()
+        if image['id'] in selected:
+            return selected
+        return [image['id']]
+
+    def _showContextMenu(self, pos):
+        """Offer bulk split/delete actions for the clicked image(s)."""
+        index = self.list_view.indexAt(pos)
+        if not index.isValid():
+            return
+        image_ids = self._contextTargets(index)
+        if not image_ids:
+            return
+
+        menu = QMenu(self.list_view)
+        split_menu = menu.addMenu(
+            f"Assign split ({len(image_ids)} image(s))"
+        )
+        for label, value in (("train", "train"), ("val", "val"),
+                             ("test", "test")):
+            action = split_menu.addAction(label)
+            action.triggered.connect(
+                lambda checked=False, v=value, ids=list(image_ids):
+                    self.splitReassignRequested.emit(ids, v)
+            )
+        split_menu.addSeparator()
+        clear_action = split_menu.addAction("Unassigned")
+        clear_action.triggered.connect(
+            lambda checked=False, ids=list(image_ids):
+                self.splitReassignRequested.emit(ids, None)
+        )
+        menu.addSeparator()
+        delete_action = menu.addAction(f"Delete {len(image_ids)} image(s)…")
+        delete_action.triggered.connect(
+            lambda checked=False, ids=list(image_ids):
+                self.deleteImagesRequested.emit(ids)
+        )
+        menu.exec(self.list_view.viewport().mapToGlobal(pos))
     
     def setSelectedIndices(self, indices: List[int]):
         """Set selected indices."""

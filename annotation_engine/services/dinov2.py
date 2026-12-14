@@ -1,6 +1,7 @@
 """
 AnnotationEngine Desktop - DINOv2 Keypoint Service
 """
+import logging
 import math
 import os
 from collections import defaultdict
@@ -12,6 +13,8 @@ from transformers import AutoImageProcessor, AutoModel
 from typing import List, Dict, Any, Optional, Callable, Tuple
 from pathlib import Path
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 from annotation_engine.services.device import DEVICE_AUTO, torch_device
 from annotation_engine.services.keypoint_references import (
@@ -50,7 +53,7 @@ class DINOv2KeypointService:
         self.device_preference = device
         self.device = torch_device(device)
         
-        print(f"Loading DINOv2 model: {model_name} on {self.device}")
+        logger.info("Loading DINOv2 model: %s on %s", model_name, self.device)
         
         self.processor = AutoImageProcessor.from_pretrained(model_name)
         self.model = AutoModel.from_pretrained(model_name).to(self.device)
@@ -59,7 +62,7 @@ class DINOv2KeypointService:
         # Patch size for DINOv2
         self.patch_size = 14
         
-        print(f"DINOv2 loaded successfully")
+        logger.info("DINOv2 loaded successfully")
     
     @torch.no_grad()
     def extract_features(self, image: Image.Image) -> Tuple[torch.Tensor, Tuple[int, int]]:

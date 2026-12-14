@@ -255,8 +255,8 @@ check("missing MobileSAM requests a download instead of running",
       downloads and len(payloads) == runs_before, (downloads, len(payloads)))
 dialog.sam_model_present = lambda: True
 
-real_sam_status = aa.mobile_sam_status
-aa.mobile_sam_status = lambda: {
+real_sam_status = aa.prompt_obb_tab.mobile_sam_status
+aa.prompt_obb_tab.mobile_sam_status = lambda: {
     "present": True, "path": TMP / "models" / "mobile_sam.pt", "size": 4096,
 }
 dialog.refreshPromptObbStatus()
@@ -264,7 +264,7 @@ check("status reports a ready MobileSAM",
       "ready" in dialog.prompt_obb_status.text().lower()
       and dialog.prompt_obb_download_btn.isHidden(),
       dialog.prompt_obb_status.text())
-aa.mobile_sam_status = lambda: {
+aa.prompt_obb_tab.mobile_sam_status = lambda: {
     "present": False, "path": TMP / "models" / "mobile_sam.pt", "size": 0,
 }
 dialog.refreshPromptObbStatus()
@@ -272,7 +272,7 @@ check("status offers a download when MobileSAM is missing",
       "not downloaded" in dialog.prompt_obb_status.text().lower()
       and not dialog.prompt_obb_download_btn.isHidden(),
       dialog.prompt_obb_status.text())
-aa.mobile_sam_status = real_sam_status
+aa.prompt_obb_tab.mobile_sam_status = real_sam_status
 dialog.close()
 
 # ------------------------------------------------------- window integration

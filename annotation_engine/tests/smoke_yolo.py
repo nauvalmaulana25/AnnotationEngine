@@ -282,10 +282,10 @@ from annotation_engine.ui.dialogs.auto_annotate import (
 
 # Keep the preset checks deterministic: no local YOLO weights, and preset
 # placeholders point at a path that cannot exist.
-real_list_yolo = aa.list_yolo_models
-real_yolo_model_path = aa.yolo_model_path
-aa.list_yolo_models = lambda: []
-aa.yolo_model_path = lambda name: TMP / "no-models" / Path(name).name
+real_list_yolo = aa.yolo_tab.list_yolo_models
+real_yolo_model_path = aa.yolo_tab.yolo_model_path
+aa.yolo_tab.list_yolo_models = lambda: []
+aa.yolo_tab.yolo_model_path = lambda name: TMP / "no-models" / Path(name).name
 
 dialog = AutoAnnotateDialog()
 check("YOLO run disabled before load", not dialog.yolo_btn.isEnabled())
@@ -357,12 +357,13 @@ check("classify model reports unsupported",
       "not supported" in dialog.yolo_task_label.text(),
       dialog.yolo_task_label.text())
 dialog.close()
-aa.list_yolo_models = real_list_yolo
-aa.yolo_model_path = real_yolo_model_path
+aa.yolo_tab.list_yolo_models = real_list_yolo
+aa.yolo_tab.yolo_model_path = real_yolo_model_path
 
 
 # ------------------------------------------------------- window integration
 import annotation_engine.ui.main_window as mw
+import annotation_engine.ui.main_window_mixins.auto_annotate as mw_auto
 
 mw.MainWindow.showWelcomeDialog = lambda self: None
 
@@ -454,7 +455,7 @@ stub = _DialogStub()
 window._auto_annotate_dialog = stub
 jobs = []
 real_run_job = window._runBackgroundJob
-real_download = mw.download_yolo_model
+real_download = mw_auto.download_yolo_model
 
 
 def fake_run_job(job_type, worker, on_done, on_error, title=""):
@@ -465,7 +466,7 @@ def fake_run_job(job_type, worker, on_done, on_error, title=""):
     return "job"
 
 
-mw.download_yolo_model = lambda name, progress_callback=None: (
+mw_auto.download_yolo_model = lambda name, progress_callback=None: (
     TMP / "models" / name
 )
 window._runBackgroundJob = fake_run_job
@@ -475,7 +476,7 @@ try:
     )
 finally:
     window._runBackgroundJob = real_run_job
-    mw.download_yolo_model = real_download
+    mw_auto.download_yolo_model = real_download
     window._auto_annotate_dialog = None
 
 check("download handler runs a yolo_download job",

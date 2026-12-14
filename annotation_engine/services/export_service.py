@@ -1,6 +1,7 @@
 """
 AnnotationEngine Desktop - Export Service
 """
+import logging
 import os
 import json
 import yaml
@@ -15,6 +16,8 @@ from annotation_engine.core.database import (
 from annotation_engine.core.image_store import is_db_image, resolve_image_path
 from annotation_engine.config import EXPORT_FORMATS
 from annotation_engine.utils.file_ops import build_labelme_payload, write_labelme_json
+
+logger = logging.getLogger(__name__)
 
 
 class ExportService:
@@ -316,7 +319,7 @@ class ExportService:
             return True
             
         except Exception as e:
-            print(f"YOLO export error: {e}")
+            logger.error("YOLO export error: %s", e)
             return False
     
     def export_labelme(
@@ -381,7 +384,7 @@ class ExportService:
             return True
 
         except Exception as e:
-            print(f"LabelMe export error: {e}")
+            logger.error("LabelMe export error: %s", e)
             return False
 
     def export_both(
@@ -432,5 +435,5 @@ class ExportService:
             return yolo_success and labelme_success
             
         except Exception as e:
-            print(f"Export both error: {e}")
+            logger.error("Export both error: %s", e)
             return False

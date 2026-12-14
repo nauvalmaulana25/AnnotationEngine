@@ -12,6 +12,7 @@ TMP = Path(tempfile.mkdtemp(prefix="ae_ui_"))
 import annotation_engine.config as config
 config.DATABASE_PATH = TMP / "test.db"
 config.PROJECTS_DIR = TMP / "projects"
+config.THUMBNAIL_CACHE_DIR = TMP / "thumbs"
 import annotation_engine.core.database as dbm
 dbm.DATABASE_PATH = config.DATABASE_PATH
 
@@ -327,6 +328,15 @@ check("label filter lists project labels",
       [fw.label_filter.itemData(i) for i in range(fw.label_filter.count())]
       == [None, "box", "car", "person"],
       [fw.label_filter.itemData(i) for i in range(fw.label_filter.count())])
+_count_texts = {
+    fw.label_filter.itemData(i): fw.label_filter.itemText(i)
+    for i in range(fw.label_filter.count())
+}
+check("label filter shows per-label image counts",
+      _count_texts.get("box") == "box (1)"
+      and _count_texts.get("car") == "car (1)"
+      and _count_texts.get("person") == "person",
+      _count_texts)
 fw.annotation_filter.setCurrentIndex(fw.annotation_filter.findData("duplicate"))
 check("duplicate filter enabled label combo", fw.label_filter.isEnabled())
 check("widget duplicate filter matches", fw.proxy_model.rowCount() == 1)
@@ -346,6 +356,15 @@ check("the proxy receives the new threshold",
 fw.duplicate_threshold.setValue(2)
 app.processEvents()
 check("lowering the threshold restores matches",
+      fw.proxy_model.rowCount() == 1, fw.proxy_model.rowCount())
+fw.applyLabelDuplicateFilter("box", 2)
+check("duplicate quick filter selects the label",
+      fw.annotation_filter.currentData() == "duplicate"
+      and fw.label_filter.currentData() == "box"
+      and fw.duplicate_threshold.value() == 2,
+      (fw.annotation_filter.currentData(), fw.label_filter.currentData(),
+       fw.duplicate_threshold.value()))
+check("duplicate quick filter narrows to that label",
       fw.proxy_model.rowCount() == 1, fw.proxy_model.rowCount())
 fw.annotation_filter.setCurrentIndex(fw.annotation_filter.findData("none"))
 check("none filter disables label combo", not fw.label_filter.isEnabled())
@@ -429,6 +448,7 @@ check("selection restored after switching filter back",
 
 # --------------------------------------------------------------- title bar
 import annotation_engine.ui.main_window as mw
+import annotation_engine.ui.main_window_mixins.auto_annotate as mw_auto
 mw.MainWindow.showWelcomeDialog = lambda self: None
 
 project_id = dbm.create_project("UI Smoke", TMP / "projects")
@@ -675,7 +695,7 @@ class FakeConvertDialog:
         return [window.current_image_id]
 
 
-mw.ConvertToBBoxDialog = FakeConvertDialog
+mw_auto.ConvertToBBoxDialog = FakeConvertDialog
 window.canvas.select_shapes(shapes=[window.canvas.shapes[0]])
 window.showConvertToBBox()
 app.processEvents()
@@ -698,6 +718,169 @@ app.processEvents()
 check("closing a project clears the Select Images toggle",
       not select_action.isChecked() and not window.sidebar.isSelectMode())
 window.close()
+
+
+# --------------------------------------------------- grid cache: project + LRU
+# The grid memoises the project row so paint does not query SQLite per tile.
+import annotation_engine.ui.widgets.image_grid as grid_mod
+
+_project_calls = {"n": 0}
+_real_get_project = grid_mod.get_project
+
+
+def _counting_get_project(project_id):
+    _project_calls["n"] += 1
+    return _real_get_project(project_id)
+
+
+grid_mod.get_project = _counting_get_project
+try:
+    cpid = dbm.create_project("CacheTest", TMP / "projects")
+    cbase = Path(dbm.get_project(cpid)["base_path"])
+    (cbase / "images").mkdir(parents=True, exist_ok=True)
+    cache_images = []
+    for i in range(5):
+        p = cbase / "images" / f"c{i}.png"
+        pm = QPixmap(40, 30)
+        pm.fill(QColor("white"))
+        pm.save(str(p))
+        iid = dbm.add_image(cpid, f"c{i}.png", f"images/c{i}.png", 40, 30)
+        cache_images.append(dbm.get_image(iid))
+
+    cmodel = ImageGridModel(cache_images)
+    _project_calls["n"] = 0
+    for img in cache_images:
+        cmodel.getThumbnail(img)
+    check("project row fetched once per grid, not per tile",
+          _project_calls["n"] == 1, _project_calls["n"])
+finally:
+    grid_mod.get_project = _real_get_project
+
+# LRU bound: the thumbnail cache never exceeds CACHE_LIMIT entries.
+lru_model = ImageGridModel()
+lru_model.CACHE_LIMIT = 3
+from collections import OrderedDict as _OD
+lru_model.thumbnails = _OD()
+for key in range(6):
+    lru_model._cachePut(lru_model.thumbnails, key, QPixmap(1, 1))
+check("LRU cache respects the limit", len(lru_model.thumbnails) == 3,
+      len(lru_model.thumbnails))
+check("LRU evicts oldest entries", list(lru_model.thumbnails.keys()) == [3, 4, 5],
+      list(lru_model.thumbnails.keys()))
+lru_model._cacheGet(lru_model.thumbnails, 3)
+lru_model._cachePut(lru_model.thumbnails, 99, QPixmap(1, 1))
+check("LRU keeps recently used entries", 3 in lru_model.thumbnails
+      and 4 not in lru_model.thumbnails, list(lru_model.thumbnails.keys()))
+
+# --------------------------------------------------- non-blocking decode (PA-1)
+# With a decode request wired, paint must not decode inline: it enqueues and
+# returns a placeholder.
+decode_cpid = dbm.create_project("DecodeTest", TMP / "projects")
+d_base = Path(dbm.get_project(decode_cpid)["base_path"])
+(d_base / "images").mkdir(parents=True, exist_ok=True)
+d_pm = QPixmap(64, 48)
+d_pm.fill(QColor("white"))
+d_pm.save(str(d_base / "images" / "d.png"))
+d_iid = dbm.add_image(decode_cpid, "d.png", "images/d.png", 64, 48)
+d_image = dbm.get_image(d_iid)
+
+decode_model = ImageGridModel([d_image])
+requested = []
+decode_model.setThumbnailRequest(
+    lambda image, size: requested.append((image['id'], size)) or True
+)
+thumb = decode_model.getThumbnail(d_image)
+check("decode request enqueues without decoding inline",
+      thumb is None and requested and requested[0][0] == d_iid, requested)
+
+# The decoded pixmap is stored and marks the row changed.
+decoded_pm = QPixmap(64, 48)
+decoded_pm.fill(QColor("red"))
+changed_rows = []
+decode_model.dataChanged.connect(
+    lambda tl, br, roles=None: changed_rows.append((tl.row(), br.row()))
+)
+decode_model.setDecodedThumbnail(d_iid, decoded_pm)
+check("decoded thumbnail is cached",
+      decode_model.getThumbnail(d_image) is not None)
+check("decoded thumbnail emits dataChanged", changed_rows == [(0, 0)],
+      changed_rows)
+
+# A failed decode is not retried on every repaint.
+fail_model = ImageGridModel([d_image])
+fail_requests = []
+fail_model.setThumbnailRequest(
+    lambda image, size: fail_requests.append(image['id']) or True
+)
+fail_model.markThumbnailFailed(d_iid)
+fail_model.getThumbnail(d_image)
+check("failed decode is not re-requested", fail_requests == [], fail_requests)
+
+
+# ------------------------------------------------ persistent thumbnail cache
+import annotation_engine.services.thumbnail_cache as tc
+from annotation_engine.services.thumbnail_prefetcher import _DecodeWorker
+
+c_image = cache_images[0]
+c_project = dbm.get_project(cpid)
+c_path = tc.thumb_cache_path(c_image, c_project, QSize(180, 180))
+check("thumbnail cache path is deterministic",
+      c_path is not None and c_path.name.startswith(f"{c_image['id']}_f"),
+      c_path)
+
+marker = QPixmap(7, 7)
+marker.fill(QColor("magenta"))
+tc.save_thumb(c_path, marker)
+check("saved thumbnail lands on disk", c_path.exists())
+
+disk_model = ImageGridModel([c_image])
+hit = disk_model.getThumbnail(c_image)
+check("disk cache serves the cached thumbnail",
+      hit is not None and (hit.width(), hit.height()) == (7, 7),
+      None if hit is None else (hit.width(), hit.height()))
+
+# A changed source file produces a new fingerprint, so the old entry misses.
+c_source = Path(c_project["base_path"]) / c_image["relative_path"]
+_stat = os.stat(c_source)
+os.utime(c_source, ns=(_stat.st_atime_ns, _stat.st_mtime_ns + 1_000_000_000))
+fresh_model = ImageGridModel([c_image])
+redecoded = fresh_model.getThumbnail(c_image)
+check("a changed file misses the cache and re-decodes",
+      redecoded is not None and redecoded.width() != 7,
+      None if redecoded is None else redecoded.width())
+
+# The decode worker persists a thumbnail and then serves it from disk.
+w_source = cbase / "images" / "w.png"
+_w_pm = QPixmap(40, 30)
+_w_pm.fill(QColor("blue"))
+_w_pm.save(str(w_source))
+w_iid = dbm.add_image(cpid, "w.png", "images/w.png", 40, 30)
+w_image = dbm.get_image(w_iid)
+w_path = tc.thumb_cache_path(w_image, dbm.get_project(cpid), QSize(180, 180))
+check("worker cache path starts empty",
+      w_path is not None and not w_path.exists(), w_path)
+worker = _DecodeWorker()
+first = worker._decode(w_image, QSize(180, 180))
+check("worker returns a decoded image", first is not None and not first.isNull())
+check("worker persists the thumbnail", w_path.exists())
+second = worker._decode(w_image, QSize(180, 180))
+check("worker serves the cached thumbnail on the second pass",
+      second is not None and second.size() == first.size())
+
+tc.purge_thumbnails(image_id=w_iid)
+check("purge removes an image's thumbnails", not w_path.exists())
+
+# The size cap evicts oldest-first.
+limit_dir = TMP / "thumbs_limit"
+limit_dir.mkdir()
+for n in range(3):
+    p = limit_dir / f"{n}.png"
+    pm = QPixmap(10, 10)
+    pm.fill(QColor("black"))
+    pm.save(str(p))
+    os.utime(p, ns=(1_000_000_000 + n, 1_000_000_000 + n))
+removed = tc.enforce_limit(limit_bytes=1, root=limit_dir)
+check("size cap evicts cached thumbnails", removed == 3, removed)
 
 print()
 if failures:

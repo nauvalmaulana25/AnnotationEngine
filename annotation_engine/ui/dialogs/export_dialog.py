@@ -6,13 +6,12 @@ from pathlib import Path
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGroupBox, QLabel,
     QPushButton, QFileDialog, QCheckBox, QRadioButton,
-    QLineEdit, QProgressBar, QMessageBox, QApplication,
+    QLineEdit, QProgressBar, QMessageBox,
     QSpinBox, QFormLayout
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal
 
 from annotation_engine.core.database import get_project
-from annotation_engine.services.export_service import ExportService
 from annotation_engine.ui.theme import set_role
 
 
@@ -22,6 +21,9 @@ class ExportDialog(QDialog):
     # Emitted when the user chooses to export to the SSH server instead of a
     # local directory. The main window performs the work in the background.
     exportToServerRequested = Signal(dict)
+    # Emitted for a local export. The main window runs it on a worker thread so
+    # the dialog (and the rest of the UI) never freezes on large projects.
+    exportToLocalRequested = Signal(dict)
     
     def __init__(self, parent=None, project_id=None, image_resolver=None):
         super().__init__(parent)
@@ -272,66 +274,27 @@ class ExportDialog(QDialog):
                 return
             output_dir = Path(project['base_path']) / 'exports'
 
+        # The main window runs the export on a worker thread and reports back
+        # through setProgress()/finishExport(), so the dialog stays responsive.
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
         self.export_btn.setEnabled(False)
-        QApplication.processEvents()
-
-        def report(percent, message):
-            self.progress_bar.setValue(int(percent))
-            self.progress_bar.setFormat(f"{message} (%p%)")
-            QApplication.processEvents()
-
-        service = ExportService(self.project_id, image_resolver=self.image_resolver)
-        ok = True
-        try:
-            if want_yolo:
-                ok = service.export_yolo(
-                    output_dir / 'yolo',
-                    use_split=self.use_split.isChecked(),
-                    split_distribution={
-                        'train': self.split_train.value() / 100,
-                        'val': self.split_val.value() / 100,
-                        'test': self.split_test.value() / 100,
-                    },
-                    include_bboxes=self.include_bbox.isChecked(),
-                    include_obb=self.include_obb.isChecked(),
-                    include_polygons=self.include_polygon.isChecked(),
-                    include_keypoints=self.include_keypoints.isChecked(),
-                    progress_callback=report,
-                ) and ok
-            if want_labelme:
-                ok = service.export_labelme(
-                    output_dir / 'labelme',
-                    copy_images=True,
-                    progress_callback=report,
-                ) and ok
-        finally:
-            self.progress_bar.setVisible(False)
-            self.export_btn.setEnabled(True)
-
-        if ok:
-            QMessageBox.information(
-                self, "Export", f"Export finished:\n{output_dir}"
-            )
-            self.accept()
-        else:
-            QMessageBox.critical(
-                self, "Export", "Export failed. Check the log for details."
-            )
+        self.exportToLocalRequested.emit({
+            **self._exportOptions(), 'output_dir': str(output_dir),
+        })
     
     # ------------------------------------------------------------------
-    # Server export (driven by the main window)
+    # Progress reporting (driven by the main window, both targets)
     # ------------------------------------------------------------------
-    def setServerProgress(self, percent: int, message: str = ""):
-        """Update the progress bar while a server export runs."""
+    def setProgress(self, percent: int, message: str = ""):
+        """Update the progress bar while an export runs in the background."""
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(int(percent))
         if message:
             self.progress_bar.setFormat(f"{message} (%p%)")
-    
-    def finishServerExport(self, ok: bool, message: str, remote_path: str = ""):
-        """Close out a server export, reporting success or failure."""
+
+    def finishExport(self, ok: bool, message: str, output_dir: str = ""):
+        """Close out a background export, reporting success or failure."""
         self.progress_bar.setVisible(False)
         self.export_btn.setEnabled(True)
         if ok:
@@ -339,3 +302,10 @@ class ExportDialog(QDialog):
             self.accept()
         else:
             QMessageBox.critical(self, "Export", message)
+
+    # Backwards-compatible aliases: the SSH path still calls these names.
+    def setServerProgress(self, percent: int, message: str = ""):
+        self.setProgress(percent, message)
+
+    def finishServerExport(self, ok: bool, message: str, remote_path: str = ""):
+        self.finishExport(ok, message, remote_path)

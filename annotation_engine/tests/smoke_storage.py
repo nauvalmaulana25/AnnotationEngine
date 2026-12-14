@@ -34,6 +34,7 @@ config.DATABASE_PATH = TMP / "test.db"
 config.PROJECTS_DIR = TMP / "projects"
 config.DB_IMAGE_CACHE_DIR = TMP / "db_image_cache"
 config.DB_IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+config.THUMBNAIL_CACHE_DIR = TMP / "thumbs"
 
 import annotation_engine.core.database as dbm
 dbm.DATABASE_PATH = config.DATABASE_PATH
@@ -724,16 +725,25 @@ guard_files = {
     "ui/widgets/image_grid.py": "annotation_engine.core.image_store",
     "services/export_service.py": "annotation_engine.core.image_store",
     "services/keypoint_references.py": "annotation_engine.core.image_store",
-    "ui/main_window.py": "annotation_engine.core.image_store",
 }
+# The window's image handling lives in the shell plus its behavioural mixins,
+# so the guard covers that whole package rather than one file.
+MAIN_WINDOW_FILES = [UI_DIR / "ui/main_window.py"] + sorted(
+    (UI_DIR / "ui/main_window_mixins").glob("*.py")
+)
 missing = [
     name for name, symbol in guard_files.items()
     if symbol not in (UI_DIR / name).read_text()
 ]
+if not any(
+    "annotation_engine.core.image_store" in path.read_text()
+    for path in MAIN_WINDOW_FILES
+):
+    missing.append("ui/main_window.py (or its mixins)")
 check("every image consumer uses the storage resolver", not missing, missing)
 
 # The three remaining raw joins are the SSH/file paths that must not change.
-raw = (UI_DIR / "ui/main_window.py").read_text()
+raw = "\n".join(path.read_text() for path in MAIN_WINDOW_FILES)
 check("only the remote/file paths keep a raw join",
       len(re.findall(r"os\.path\.join\(project\['base_path'\]", raw)) == 3,
       len(re.findall(r"os\.path\.join\(project\['base_path'\]", raw)))

@@ -19,6 +19,8 @@ class SidebarWidget(QWidget):
     imageSelected = Signal(int)
     imageDoubleClicked = Signal(int)
     selectionChanged = Signal(list)
+    splitReassignRequested = Signal(list, object)   # image_ids, split|None
+    deleteImagesRequested = Signal(list)            # image_ids
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -35,6 +37,12 @@ class SidebarWidget(QWidget):
         self.image_grid.imageSelected.connect(self.imageSelected)
         self.image_grid.imageDoubleClicked.connect(self.imageDoubleClicked)
         self.image_grid.selectionChanged.connect(self.selectionChanged)
+        self.image_grid.splitReassignRequested.connect(
+            self.splitReassignRequested
+        )
+        self.image_grid.deleteImagesRequested.connect(
+            self.deleteImagesRequested
+        )
         
         layout.addWidget(self.image_grid)
     
@@ -53,6 +61,28 @@ class SidebarWidget(QWidget):
     def setPrefetchRequest(self, request):
         """Set a background prefetch callback so painting never blocks."""
         self.image_grid.setPrefetchRequest(request)
+
+    def setThumbnailRequest(self, request):
+        """Set a background decode callback for local/DB thumbnails."""
+        self.image_grid.setThumbnailRequest(request)
+
+    def setThumbnailSize(self, size: int):
+        """Resize grid tiles (settings)."""
+        self.image_grid.setThumbnailSize(size)
+
+    def updateImageField(self, image_ids, field: str, value):
+        """Apply an in-place edit to the matching grid rows."""
+        return self.image_grid.model.updateImageField(
+            image_ids, field, value
+        )
+
+    def onThumbnailDecoded(self, image_id: int, pixmap):
+        """Store a background-decoded thumbnail and repaint its row."""
+        self.image_grid.onThumbnailDecoded(image_id, pixmap)
+
+    def onThumbnailDecodeFailed(self, image_id: int):
+        """Mark a failed decode so the grid stops retrying it."""
+        self.image_grid.onThumbnailDecodeFailed(image_id)
 
     def invalidateThumbnail(self, image_id: int):
         """Drop a cached thumbnail so it is regenerated from the local file."""

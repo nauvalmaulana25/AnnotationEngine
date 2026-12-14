@@ -11,6 +11,7 @@ Two backends:
 :func:`grounding_dino_mode` picks the backend from the hardware.
 """
 import base64
+import logging
 import os
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Callable
@@ -27,6 +28,8 @@ from annotation_engine.services.device import (
 
 # Hugging Face model backing the local path (public; no token required).
 GROUNDING_DINO_MODEL_ID = "IDEA-Research/grounding-dino-tiny"
+
+logger = logging.getLogger(__name__)
 
 
 def grounding_dino_mode() -> str:
@@ -253,7 +256,7 @@ class GroundingDINOService:
                 results[image_path] = detections
             except Exception as e:
                 results[image_path] = []
-                print(f"Error processing {image_path}: {e}")
+                logger.warning("Error processing %s: %s", image_path, e)
         
         if progress_callback:
             progress_callback(100, f"Completed {total} images")

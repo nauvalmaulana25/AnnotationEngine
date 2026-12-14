@@ -166,6 +166,10 @@ class Database:
         conn.execute("PRAGMA busy_timeout = 30000")
         try:
             conn.execute("PRAGMA journal_mode = WAL")
+            # NORMAL is safe with WAL (a crash can lose the last transaction
+            # but never corrupt the file) and is markedly faster than FULL,
+            # which fsyncs on every autosave write.
+            conn.execute("PRAGMA synchronous = NORMAL")
         except sqlite3.OperationalError:
             # A read-only or locked database keeps its current journal mode;
             # that only costs concurrency, not correctness.
@@ -316,6 +320,13 @@ def delete_project(project_id: int) -> bool:
             purge_cache(project_id)
         except Exception:  # cache cleanup must never fail a delete
             pass
+        try:
+            from annotation_engine.services.thumbnail_cache import (
+                purge_thumbnails,
+            )
+            purge_thumbnails(project_id)
+        except Exception:  # thumbnail cleanup must never fail a delete
+            pass
     return deleted
 
 def clean_database() -> bool:
@@ -462,6 +473,16 @@ def set_image_storage(image_id: int, storage: str) -> None:
     )
 
 
+def set_image_split(image_id: int, split: Optional[str]) -> bool:
+    """Assign an image's dataset split, or clear it when ``split`` is None.
+
+    Only ``train``/``val``/``test`` are accepted; any other value (including
+    ``None``) stores an unassigned image, matching the import dialog's "None".
+    """
+    value = split if split in ('train', 'val', 'test') else None
+    return update_image(image_id, split=value)
+
+
 def get_project_backup(project_id: int) -> bool:
     """Whether imports for this project are copied into the project folder."""
     project = get_project(project_id)
@@ -519,6 +540,13 @@ def delete_image(image_id: int) -> bool:
             from annotation_engine.core.image_store import purge_cache
             purge_cache(image.get('project_id'), image_id)
         except Exception:  # cache cleanup must never fail a delete
+            pass
+        try:
+            from annotation_engine.services.thumbnail_cache import (
+                purge_thumbnails,
+            )
+            purge_thumbnails(image.get('project_id'), image_id)
+        except Exception:  # thumbnail cleanup must never fail a delete
             pass
     return deleted
 

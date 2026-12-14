@@ -209,6 +209,7 @@ class LabelListWidget(QWidget):
     instanceConvertRequested = Signal(int, str)   # index, target shape type
     instanceReorderRequested = Signal(int, str)   # index, "front" | "back"
     obbRotateRequested = Signal(str, int)         # label, +90 / -90
+    filterDuplicatesRequested = Signal(str)       # label: show ≥2 of it
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -598,6 +599,7 @@ class LabelListWidget(QWidget):
             rotate_ccw = menu.addAction("Turn Box Arrow Anticlockwise 90°")
             menu.addSeparator()
         rename_action = menu.addAction("Rename Label...")
+        filter_dupes = menu.addAction("Filter Images with ≥2 of This Label")
         remove_action = menu.addAction("Remove Label")
 
         chosen = menu.exec(global_pos)
@@ -611,6 +613,8 @@ class LabelListWidget(QWidget):
             self.obbRotateRequested.emit(label, -90)
         elif chosen is rename_action:
             self.renameLabelRequested.emit(label)
+        elif chosen is filter_dupes:
+            self.filterDuplicatesRequested.emit(label)
         elif chosen is remove_action:
             self.removeLabelRequested.emit(label)
 

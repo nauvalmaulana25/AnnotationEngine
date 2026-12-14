@@ -259,6 +259,35 @@ check("undo restores labels",
       [s.label for s in canvas.shapes])
 canvas.redo()
 
+# Repeated undo/redo cycles must stay consistent (history reuses the existing
+# snapshot rather than copying again, so guard against aliasing bugs).
+canvas.loadShapes([
+    {"label": "a", "points": [[0, 0], [10, 10]], "shape_type": "rectangle"},
+    {"label": "b", "points": [[20, 20], [30, 30]], "shape_type": "rectangle"},
+])
+canvas.renameLabelCategory("a", "a1")
+canvas.renameLabelCategory("b", "b1")
+for _ in range(3):
+    canvas.undo()
+    canvas.undo()
+    check("undo cycle returns to original labels",
+          [s.label for s in canvas.shapes] == ["a", "b"],
+          [s.label for s in canvas.shapes])
+    canvas.redo()
+    canvas.redo()
+    check("redo cycle returns to renamed labels",
+          [s.label for s in canvas.shapes] == ["a1", "b1"],
+          [s.label for s in canvas.shapes])
+    canvas.undo()
+    canvas.undo()
+
+# Restore the state the remaining checks expect (they select shapes[2]).
+canvas.loadShapes([
+    {"label": "lion", "points": [[10, 10], [50, 50]], "shape_type": "rectangle"},
+    {"label": "lion", "points": [[60, 60], [90, 90]], "shape_type": "rectangle"},
+    {"label": "dog", "points": [[100, 100], [120, 120]], "shape_type": "rectangle"},
+])
+
 # selected-shape rename
 canvas.select_shapes(shapes=[canvas.shapes[2]])
 selected = canvas.renameSelectedShapesLabel("wolf")

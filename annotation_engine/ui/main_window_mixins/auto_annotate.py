@@ -1,0 +1,2409 @@
+"""Running and applying the auto-annotation models."""
+
+import logging
+import os
+from typing import Optional, List
+from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QSettings
+from annotation_engine.core.database import (
+    get_project, get_project_images, get_image, update_image, save_annotation,
+    get_annotation, get_setting, get_project_labels, get_project_annotations,
+)
+from annotation_engine.ui.dialogs.auto_annotate import AutoAnnotateDialog
+from annotation_engine.ui.dialogs.convert_to_bbox import (
+    CONVERT_SCOPE_SHAPES, ConvertToBBoxDialog,
+)
+from annotation_engine.ui.canvas import AnnotationCanvas
+from annotation_engine.utils.file_ops import build_labelme_payload
+from annotation_engine.services.mobile_sam import MobileSAMService
+from annotation_engine.services.yolo_service import YOLOService
+from annotation_engine.services.yoloe_service import YOLOEService
+from annotation_engine.services.keypoint_references import (
+    build_reference, is_object_shape, list_reference_candidates,
+    materialise_reference, next_group_id, objects_with_keypoints,
+    polygon_centroid, shape_bbox, shape_polygon, visual_prompt_specs,
+)
+from annotation_engine.services.grounding_dino import (
+    GroundingDINOSync, LocalGroundingDINOService, grounding_dino_mode,
+)
+from annotation_engine.services.obb_refine import (
+    fallback_rectangle_shape, oriented_shape,
+)
+from annotation_engine.services.model_manager import (
+    download_mobile_sam, download_yolo_model, ensure_yoloe_text_encoder,
+    mobile_sam_status,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class AutoAnnotateMixin:
+
+    # Auto-annotate
+    def showAutoAnnotate(
+        self, checked=False, *, initial_tab=None, reference_image_id=None
+    ):
+        if not self.current_project_id:
+            QMessageBox.warning(self, "No Project", "Please open a project first.")
+            return
+        
+        selected_images = self.sidebar.getSelectedImageIds()
+
+        references = list_reference_candidates(self.current_project_id)
+        annotations = get_project_annotations(self.current_project_id)
+
+        dialog = AutoAnnotateDialog(
+            self,
+            self.current_project_id,
+            selected_images,
+            labels=self._autoAnnotateLabels(),
+            annotated_count=len(annotations),
+            reference_candidates=references,
+            initial_tab=initial_tab,
+            reference_image_id=reference_image_id,
+        )
+        dialog.runMobileSAM.connect(self.runMobileSam)
+        dialog.downloadMobileSAM.connect(self.downloadMobileSamModel)
+        dialog.runYolo.connect(self.runYolo)
+        dialog.loadYoloModel.connect(self.loadYoloModel)
+        dialog.downloadYoloModel.connect(self.downloadYoloModel)
+        dialog.runYoloe.connect(self.runYoloe)
+        dialog.downloadYoloeModel.connect(self.downloadYoloeModel)
+        dialog.downloadYoloeTextEncoder.connect(self.downloadYoloeTextEncoder)
+        dialog.runGroundingDINO.connect(self.runGroundingDINO)
+        dialog.runPromptObb.connect(self.runPromptObb)
+        dialog.runKeypoints.connect(self.runKeypoints)
+        dialog.annotateReference.connect(self._requestReferenceAnnotation)
+        self._auto_annotate_dialog = dialog
+        self._pending_reference_image_id = None
+        try:
+            dialog.exec()
+        finally:
+            self._auto_annotate_dialog = None
+
+        if self._pending_reference_image_id is not None:
+            image_id = self._pending_reference_image_id
+            self._pending_reference_image_id = None
+            self._startReferenceAnnotation(image_id)
+
+    def _requestReferenceAnnotation(self, image_id: int):
+        """Close the dialog so the selected image can be annotated."""
+        self._pending_reference_image_id = int(image_id)
+        dialog = self._auto_annotate_dialog
+        if dialog is not None:
+            dialog.reject()
+
+    def _startReferenceAnnotation(self, image_id: int):
+        """Open a reference image with the normal drawing tools."""
+        self.loadImage(int(image_id))
+        self.setTool("bbox")
+        self._reference_return_image_id = int(image_id)
+        self.status_bar.showMessage(
+            "Draw the reference object and its keypoints, then press Ctrl+S "
+            "to return to Auto Annotate.",
+            15000,
+        )
+
+    def _autoAnnotateLabels(self) -> List[str]:
+        """Labels offered to the auto-annotate dialogs, in sidebar order."""
+        labels = list(self.label_list.getLabels()) if self.label_list else []
+        if labels or not self.current_project_id:
+            return labels
+        return [row['name'] for row in get_project_labels(self.current_project_id)]
+
+    # ------------------------------------------------------------------
+    # Auto-annotate image scope
+    # ------------------------------------------------------------------
+    def _resolveScopeImageIds(
+        self,
+        scope: str,
+        selected_ids=None,
+        exclude_ids=(),
+    ) -> List[int]:
+        """Return the image ids an auto-annotate run should touch.
+
+        ``selected_ids`` is the grid selection captured when the dialog
+        opened.  Ids outside the current project are ignored, so a stale
+        dialog cannot write into another project.
+        """
+        scope = scope or 'current'
+        excluded = {int(i) for i in (exclude_ids or [])}
+
+        if scope == 'all':
+            ids = [img['id'] for img in get_project_images(self.current_project_id)]
+        elif scope == 'selected':
+            project_ids = {
+                img['id'] for img in get_project_images(self.current_project_id)
+            }
+            ids = [
+                int(i) for i in (selected_ids or [])
+                if int(i) in project_ids
+            ]
+        else:
+            ids = [self.current_image_id] if self.current_image_id else []
+
+        return [image_id for image_id in ids if image_id not in excluded]
+
+    def _warnEmptyScope(self, scope: str, engine: str):
+        """Explain why a scope produced no images to process."""
+        if scope == 'selected':
+            QMessageBox.warning(
+                self, engine, "Select at least one image in the sidebar first."
+            )
+        elif scope == 'all':
+            QMessageBox.warning(self, engine, "This project has no images.")
+        else:
+            QMessageBox.warning(
+                self, "No Image", f"Open an image before running {engine}."
+            )
+
+    # ------------------------------------------------------------------
+    # MobileSAM
+    # ------------------------------------------------------------------
+    def mobileSamService(self, device: str = None) -> MobileSAMService:
+        """Return the shared MobileSAM service, creating it on first use.
+
+        A changed device preference replaces the service, since the device is
+        resolved once at construction.
+        """
+        from annotation_engine.services.device import DEVICE_AUTO
+
+        wanted = device or DEVICE_AUTO
+        if (
+            self._mobile_sam is None
+            or getattr(self._mobile_sam, "device_preference", None) != wanted
+        ):
+            if self._mobile_sam is not None:
+                self._mobile_sam.unload()
+            self._mobile_sam = MobileSAMService(device=wanted)
+        return self._mobile_sam
+
+    def downloadMobileSamModel(self):
+        """Download the MobileSAM checkpoint into the models directory."""
+        dialog = self._auto_annotate_dialog
+
+        def worker(progress_callback=None):
+            return str(download_mobile_sam(progress_callback=progress_callback))
+
+        def on_done(path: str):
+            if dialog is not None:
+                dialog.refreshModelStatus()
+                dialog.setProgress(100, "MobileSAM model ready")
+            self.status_bar.showMessage(f"MobileSAM model saved to {path}", 5000)
+
+        def on_error(message: str):
+            if dialog is not None:
+                dialog.setProgress(0, "Download failed")
+            QMessageBox.critical(
+                self, "Download Failed",
+                f"Could not download the MobileSAM model:\n{message}"
+            )
+
+        self._runBackgroundJob(
+            'mobile_sam_download', worker, on_done, on_error,
+            title="Downloading MobileSAM",
+        )
+
+    def runMobileSam(self, options: dict):
+        """Segment boxes with MobileSAM, in the background."""
+        if not self.current_project_id:
+            return
+
+        label = options.get('label')
+        labels = options.get('labels')
+        if labels is None:
+            # Older callers passed a single label (or the all-labels sentinel).
+            labels = [] if label in (None, '', '__all__') else [label]
+        labels = [name for name in labels if name]
+        source = options.get('source') or 'existing'
+        device = options.get('device') or 'auto'
+        remove_boxes = bool(options.get('remove_boxes'))
+
+        if source == 'existing':
+            if not self.current_image_id:
+                QMessageBox.warning(
+                    self, "No Image", "Open an image before running MobileSAM."
+                )
+                return
+            image_ids = [self.current_image_id]
+        elif source == 'selected':
+            image_ids = self._resolveScopeImageIds(
+                'selected', options.get('image_ids')
+            )
+            if not image_ids:
+                self._warnEmptyScope('selected', "MobileSAM")
+                return
+        else:
+            # "All annotated images" means exactly that. The dialog's selection
+            # holds whatever the user clicked to open an image, so it cannot be
+            # used to decide the scope.
+            image_ids = list(
+                get_project_annotations(self.current_project_id).keys()
+            )
+
+        # Persist in-flight edits first: the boxes are read from saved data.
+        self._flushAutosave()
+
+        tasks = []
+        skipped = 0
+        for image_id in image_ids:
+            image = get_image(image_id)
+            if not image:
+                continue
+            project = get_project(self.current_project_id)
+            if not project:
+                return
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                skipped += 1
+                continue
+
+            annotation = get_annotation(image_id)
+            shapes = annotation['data'].get('shapes', []) if annotation else []
+            matched = [
+                (index, shape) for index, shape in enumerate(shapes)
+                if self._boxMatchesLabels(shape, labels)
+            ]
+            prompts = []
+            for _, shape in matched:
+                box = self._shapeBox(shape)
+                if box is not None:
+                    prompts.append({
+                        'box': box,
+                        'label': shape.get('label') or 'object',
+                        'removable': (shape.get('shape_type') or '') == 'rectangle',
+                        'shape': shape,
+                    })
+            if not prompts:
+                skipped += 1
+                continue
+            tasks.append({
+                'image_id': image_id,
+                'image_path': image_path,
+                'prompts': prompts,
+                'shapes': shapes,
+            })
+
+        if not tasks:
+            QMessageBox.information(
+                self, "MobileSAM",
+                "No rectangles matched. Draw bounding boxes first, or tick "
+                "the labels you want to segment."
+            )
+            return
+
+        min_score = float(options.get('iou_threshold') or 0.0)
+        # A single ticked label names the output; otherwise each mask keeps the
+        # label of the box that prompted it.
+        fallback_label = labels[0] if len(labels) == 1 else None
+
+        def worker(progress_callback=None):
+            service = self.mobileSamService(device)
+            results = {}
+            skipped_boxes = []
+            total = len(tasks)
+            for index, task in enumerate(tasks):
+                def report(percent, message, _i=index):
+                    overall = int(((_i + percent / 100) / total) * 100)
+                    progress_callback(overall, message)
+
+                # Each mask keeps the label of the box that prompted it, so an
+                # all-labels run still produces per-class shapes.
+                entries = service.segment_labeled(
+                    task['image_path'],
+                    [prompt['box'] for prompt in task['prompts']],
+                    [prompt['label'] for prompt in task['prompts']],
+                    report,
+                    min_score=min_score,
+                )
+                results[task['image_id']] = entries
+                for missing in getattr(service, 'last_skipped_labels', []):
+                    skipped_boxes.append((task['image_id'], missing))
+            return {
+                'results': results,
+                'label': fallback_label,
+                'tasks': tasks,
+                'device': service.device_description,
+                'skipped_boxes': skipped_boxes,
+            }
+
+        def on_done(result: dict):
+            self._applyMobileSamResult(result, remove_boxes=remove_boxes)
+            for image_id, missing in result.get('skipped_boxes') or []:
+                logger.info(
+                    "MobileSAM skipped a box on image %s (label %r): "
+                    "no mask above the confidence floor",
+                    image_id, missing,
+                )
+            if skipped:
+                self.status_bar.showMessage(
+                    f"MobileSAM finished; {skipped} image(s) had no matching boxes",
+                    4000,
+                )
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self, "MobileSAM Failed", f"Segmentation failed:\n{message}"
+            )
+
+        self._mobile_sam_job = self._runBackgroundJob(
+            'mobile_sam', worker, on_done, on_error,
+            title="Running MobileSAM",
+        )
+
+    @staticmethod
+    def _shapeBox(shape: dict) -> Optional[List[float]]:
+        """Return a shape's bounding box as ``[x1, y1, x2, y2]``."""
+        points = shape.get('points') or []
+        if not points:
+            return None
+        xs = [p[0] for p in points if len(p) >= 2]
+        ys = [p[1] for p in points if len(p) >= 2]
+        if not xs or not ys:
+            return None
+        return [float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))]
+
+    @staticmethod
+    def _boxMatchesLabels(shape: dict, labels: Optional[List[str]]) -> bool:
+        """Whether a shape should prompt MobileSAM for the chosen labels.
+
+        Only rectangles qualify. MobileSAM is box-prompted, and a generated
+        polygon must never feed back in as a prompt: doing so re-segments it
+        on every run and multiplies the shape count.
+        """
+        if (shape.get('shape_type') or '') != 'rectangle':
+            return False
+        if not labels:
+            return True
+        return (shape.get('label') or '') in set(labels)
+
+    def _applyMobileSamResult(self, result: dict, *, remove_boxes: bool = False):
+        """Add the generated polygons to each image, dropping their prompts."""
+        results = result.get('results') or {}
+        tasks = {task['image_id']: task for task in (result.get('tasks') or [])}
+        fallback_label = result.get('label')
+        added = 0
+        removed = 0
+        duplicates = 0
+        others_changed = False
+
+        for image_id, entries in results.items():
+            if not entries:
+                continue
+            image = get_image(image_id)
+            if not image:
+                continue
+
+            task = tasks.get(image_id) or {}
+            source_shapes = list(task.get('shapes') or [])
+            prompts = task.get('prompts') or []
+
+            # Which prompts actually produced a mask, identified by identity of
+            # the box rather than list position, so a concurrent edit cannot
+            # make us delete the wrong shape.
+            used = set()
+            for prompt_index, _label, _polygon in entries:
+                if 0 <= prompt_index < len(prompts):
+                    used.add(prompt_index)
+
+            if remove_boxes:
+                # Only rectangles: a hand-drawn polygon may carry detail the
+                # mask does not reproduce.
+                doomed = [
+                    id(prompts[i]['shape'])
+                    for i in used
+                    if prompts[i].get('removable')
+                ]
+                kept = [s for s in source_shapes if id(s) not in doomed]
+                removed += len(source_shapes) - len(kept)
+                source_shapes = kept
+
+            new_shapes = list(source_shapes)
+            skipped_duplicates = 0
+            for _index, label, polygon in entries:
+                final_label = label or fallback_label or 'object'
+                if self._hasEquivalentPolygon(new_shapes, final_label, polygon):
+                    # Already segmented: re-adding it would duplicate the shape
+                    # every time the user re-runs with boxes kept.
+                    skipped_duplicates += 1
+                    continue
+                new_shapes.append({
+                    'label': final_label,
+                    'points': polygon,
+                    'group_id': None,
+                    'description': '',
+                    'shape_type': 'polygon',
+                    'flags': {},
+                    'mask': None,
+                })
+                added += 1
+
+            duplicates += skipped_duplicates
+
+            if image_id == self.current_image_id:
+                # applyShapes keeps the undo history, so both the new masks and
+                # the removed prompts can be undone with Ctrl+Z.
+                self.canvas.applyShapes(new_shapes)
+            else:
+                self._saveShapesForImage(image, new_shapes)
+                others_changed = True
+
+        if others_changed:
+            # Other images were written straight to the database; refresh the
+            # grid so their thumbnails stop showing stale annotations.
+            self._syncGridAnnotations()
+
+        device = result.get('device')
+        suffix = f" on {device}" if device else ""
+        skipped_boxes = len(result.get('skipped_boxes') or [])
+        if added:
+            detail = f"MobileSAM added {added} shape(s){suffix}"
+            if removed:
+                detail += f", removed {removed} box(es)"
+            if duplicates:
+                detail += f", skipped {duplicates} already-segmented box(es)"
+            if skipped_boxes:
+                detail += f"; {skipped_boxes} box(es) had no usable mask"
+            self.status_bar.showMessage(detail, 6000)
+        elif duplicates:
+            self.status_bar.showMessage(
+                f"MobileSAM skipped {duplicates} already-segmented box(es)",
+                5000,
+            )
+        else:
+            message = "MobileSAM produced no usable masks"
+            if skipped_boxes:
+                message += f" ({skipped_boxes} box(es) below the confidence floor)"
+            self.status_bar.showMessage(message, 5000)
+
+    # Tolerance in pixels when deciding two masks are the same shape.
+    POLYGON_MATCH_TOLERANCE = 2.0
+
+    @classmethod
+    def _hasEquivalentPolygon(cls, shapes: List[dict], label: str,
+                              polygon: List[List[float]]) -> bool:
+        """Whether ``shapes`` already holds this polygon under this label.
+
+        MobileSAM is deterministic, so a re-run over the same box reproduces
+        the same outline; comparing bounds is enough to spot it. The small
+        tolerance absorbs float noise without merging genuinely distinct masks.
+        """
+        new_bounds = cls._polygonBounds(polygon)
+        if new_bounds is None:
+            return False
+        for shape in shapes:
+            if (shape.get('shape_type') or '') != 'polygon':
+                continue
+            if (shape.get('label') or '') != label:
+                continue
+            bounds = cls._polygonBounds(shape.get('points') or [])
+            if bounds is None:
+                continue
+            if all(
+                abs(a - b) <= cls.POLYGON_MATCH_TOLERANCE
+                for a, b in zip(bounds, new_bounds)
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _polygonBounds(points: List) -> Optional[List[float]]:
+        """Return ``[min_x, min_y, max_x, max_y]`` for a point list."""
+        coords = [
+            (float(p[0]), float(p[1]))
+            for p in (points or [])
+            if len(p) >= 2
+        ]
+        if not coords:
+            return None
+        xs = [c[0] for c in coords]
+        ys = [c[1] for c in coords]
+        return [min(xs), min(ys), max(xs), max(ys)]
+
+    def _saveShapesForImage(self, image: dict, shapes: List[dict]):
+        """Persist shapes for an image that is not currently open."""
+        payload = build_labelme_payload(
+            shapes=shapes,
+            image_path=self._labelImagePath(image),
+            image_width=image['width'] or 0,
+            image_height=image['height'] or 0,
+        )
+        save_annotation(image['id'], payload)
+        update_image(image['id'], has_annotation=1)
+        self._writeLabelFile(image, payload)
+
+    # ------------------------------------------------------------------
+    # Auto-Segment and shape utilities
+    # ------------------------------------------------------------------
+    AUTO_SEGMENT_SETTING_KEY = "annotation/auto_segment"
+
+    def onAutoSegmentToggled(self, enabled: bool):
+        """Remember whether new boxes should become segments."""
+        QSettings().setValue(
+            self.AUTO_SEGMENT_SETTING_KEY, "1" if enabled else "0"
+        )
+        self.status_bar.showMessage(
+            "Auto-Segment on: new boxes become segments"
+            if enabled
+            else "Auto-Segment off: new boxes stay boxes",
+            4000,
+        )
+
+    def _maybeAutoSegment(self, shape_data: dict):
+        """Segment a freshly drawn box when Auto-Segment is enabled."""
+        if not self.current_image_id or self.toolbar is None:
+            return
+        if not self.toolbar.isAutoSegmentEnabled():
+            return
+        # Only axis-aligned boxes: a polygon is already a segment and an
+        # oriented box has its own shape MobileSAM would flatten.
+        if (shape_data.get('shape_type') or '') != 'rectangle':
+            return
+        box = self._shapeBox(shape_data)
+        if box is None or box[2] <= box[0] or box[3] <= box[1]:
+            return
+
+        if not mobile_sam_status().get('present'):
+            reply = QMessageBox.question(
+                self, "Auto-Segment",
+                "Auto-Segment needs the MobileSAM model, which is not "
+                "downloaded yet.\n\nDownload it now? The box stays as drawn "
+                "until the model is ready.",
+                QMessageBox.Yes | QMessageBox.Cancel,
+            )
+            if reply != QMessageBox.Yes:
+                self.toolbar.setAutoSegment(False)
+                self.onAutoSegmentToggled(False)
+                return
+            self.downloadMobileSamModel()
+            return
+
+        image = get_image(self.current_image_id)
+        if not image:
+            return
+        image_path = self.ensure_local_image(image)
+        if not image_path or not os.path.exists(image_path):
+            return
+
+        # Everything needed to find this exact shape again: the user may undo,
+        # delete it, or switch images while the model runs.
+        snapshot = {
+            'image_id': int(self.current_image_id),
+            'label': shape_data.get('label') or '',
+            'points': [
+                [float(point[0]), float(point[1])]
+                for point in (shape_data.get('points') or [])
+                if len(point) >= 2
+            ],
+        }
+
+        def worker(progress_callback=None):
+            service = self.mobileSamService('auto')
+            polygons = service.segment_polygons(
+                image_path, [box], progress_callback
+            )
+            return {
+                'snapshot': snapshot,
+                'polygon': polygons[0] if polygons else None,
+                'device': service.device_description,
+            }
+
+        def on_done(result: dict):
+            self._applyAutoSegmentResult(result)
+
+        def on_error(message: str):
+            self.status_bar.showMessage(
+                f"Auto-Segment failed; the box was kept ({message})", 6000
+            )
+
+        self.status_bar.showMessage(
+            f"Segmenting {snapshot['label'] or 'box'}…", 4000
+        )
+        self._runBackgroundJob(
+            'auto_segment', worker, on_done, on_error, title="Auto-Segment",
+        )
+
+    @classmethod
+    def _locateShape(
+        cls, shapes: List[dict], snapshot: dict
+    ) -> Optional[int]:
+        """Find the shape a snapshot describes, newest match first."""
+        label = snapshot.get('label') or ''
+        wanted = snapshot.get('points') or []
+        tolerance = cls.POLYGON_MATCH_TOLERANCE
+        found = None
+        for index, shape in enumerate(shapes or []):
+            if (shape.get('label') or '') != label:
+                continue
+            points = shape.get('points') or []
+            if len(points) != len(wanted):
+                continue
+            matches = True
+            for point, target in zip(points, wanted):
+                if (
+                    abs(float(point[0]) - float(target[0])) > tolerance
+                    or abs(float(point[1]) - float(target[1])) > tolerance
+                ):
+                    matches = False
+                    break
+            if matches:
+                # A duplicate drawn later is the one that just triggered the
+                # job, so the last match wins.
+                found = index
+        return found
+
+    def _applyAutoSegmentResult(self, result: dict):
+        """Replace the prompting box with the mask's polygon."""
+        snapshot = result.get('snapshot') or {}
+        polygon = result.get('polygon')
+        image_id = snapshot.get('image_id')
+        label = snapshot.get('label') or 'box'
+        device = result.get('device')
+        suffix = f" on {device}" if device else ""
+
+        if not image_id or not polygon:
+            self.status_bar.showMessage(
+                f"Auto-Segment found no usable mask for {label}; the box "
+                "was kept",
+                6000,
+            )
+            return
+        if self.canvas is None:
+            return
+
+        if image_id == self.current_image_id:
+            shapes = self.canvas.getShapesData()
+        else:
+            annotation = get_annotation(image_id)
+            shapes = list(
+                ((annotation or {}).get('data') or {}).get('shapes') or []
+            )
+
+        index = self._locateShape(shapes, snapshot)
+        if index is None:
+            # Undone, deleted or edited while the model ran: dropping the
+            # stale mask beats overwriting a shape the user has since changed.
+            self.status_bar.showMessage(
+                f"Auto-Segment result for {label} discarded (the box changed)",
+                5000,
+            )
+            return
+
+        replacement = dict(shapes[index])
+        replacement['points'] = polygon
+        replacement['shape_type'] = 'polygon'
+        replacement['mask'] = None
+        new_shapes = list(shapes)
+        new_shapes[index] = replacement
+
+        if image_id == self.current_image_id:
+            # One undo step puts the box back.
+            self.canvas.applyShapes(new_shapes)
+        else:
+            image = get_image(image_id)
+            if not image:
+                return
+            self._saveShapesForImage(image, new_shapes)
+            self._syncGridAnnotations()
+        self.status_bar.showMessage(f"Segmented {label}{suffix}", 4000)
+
+    def _refreshConvertToBBoxState(self):
+        """Enable Convert to BBox whenever a project is loaded.
+
+        The dialog offers "all images", which needs no selection, so gating the
+        action on the current selection would hide a valid scope.
+        """
+        if self.toolbar is None:
+            return
+        self.toolbar.setConvertToBBoxEnabled(bool(self.current_project_id))
+
+    def showConvertToBBox(self, checked=False):
+        """Ask for a scope, then convert segments to bounding boxes."""
+        if not self.current_project_id:
+            QMessageBox.warning(
+                self, "No Project", "Please open a project first."
+            )
+            return
+
+        # Pending canvas edits must reach the dialog's counts and the writes.
+        self._flushAutosave()
+
+        annotations = get_project_annotations(self.current_project_id)
+        if self.current_image_id:
+            # The live canvas is the source of truth for the open image; the
+            # database copy lags behind the autosave timer.
+            annotations[self.current_image_id] = (
+                self.canvas.getShapesData() if self.canvas else []
+            )
+
+        dialog = ConvertToBBoxDialog(
+            self,
+            annotations=annotations,
+            labels=self._autoAnnotateLabels(),
+            current_image_id=self.current_image_id,
+            selected_image_ids=self.sidebar.getSelectedImageIds(),
+            selected_shapes=self._selectedShapesData(),
+            image_count=len(get_project_images(self.current_project_id)),
+        )
+        if not dialog.exec():
+            return
+        self._applyConvertToBBox(
+            dialog.scope(), set(dialog.selectedLabels()), dialog.imageIds()
+        )
+
+    def _selectedShapesData(self) -> List[dict]:
+        """Shape dicts for the current canvas selection."""
+        if not self.canvas:
+            return []
+        shapes = self.canvas.getShapesData()
+        return [
+            shapes[index]
+            for index in self.canvas.getSelectedIndices()
+            if 0 <= index < len(shapes)
+        ]
+
+    def _applyConvertToBBox(
+        self, scope: str, labels: set, image_ids: List[int]
+    ):
+        """Convert the chosen images' segments and persist the result."""
+        if not image_ids:
+            self.status_bar.showMessage("Nothing to convert", 4000)
+            return
+
+        total_converted = 0
+        total_skipped = 0
+        touched = 0
+        current_changed = False
+        others_changed = False
+
+        for image_id in image_ids:
+            if image_id == self.current_image_id and self.canvas is not None:
+                source_shapes = self.canvas.getShapesData()
+                # "Selected shapes" restricts the run to those positions; the
+                # rest of the image is returned unchanged.
+                indices = None
+                if scope == CONVERT_SCOPE_SHAPES:
+                    indices = set(self.canvas.getSelectedIndices())
+                    if not indices:
+                        continue
+                new_shapes, converted, skipped = (
+                    AnnotationCanvas.convertShapeDicts(
+                        source_shapes, "rectangle", labels, indices
+                    )
+                )
+                total_skipped += skipped
+                if not converted:
+                    continue
+                # One undo step restores every shape on this image.
+                self.canvas.applyShapes(new_shapes)
+                current_changed = True
+            else:
+                image = get_image(image_id)
+                if not image:
+                    continue
+                annotation = get_annotation(image_id)
+                shapes = list(
+                    ((annotation or {}).get('data') or {}).get('shapes') or []
+                )
+                new_shapes, converted, skipped = (
+                    AnnotationCanvas.convertShapeDicts(
+                        shapes, "rectangle", labels
+                    )
+                )
+                total_skipped += skipped
+                if not converted:
+                    continue
+                self._saveShapesForImage(image, new_shapes)
+                others_changed = True
+
+            total_converted += converted
+            touched += 1
+
+        if others_changed:
+            # Other images were written straight to the database.
+            self._syncGridAnnotations()
+
+        if total_converted:
+            message = (
+                f"Converted {total_converted} segment(s) in {touched} image(s)"
+            )
+            if total_skipped:
+                message += (
+                    f"; skipped {total_skipped} (points, lines or locked)"
+                )
+            self.status_bar.showMessage(message, 6000)
+        else:
+            message = "Nothing to convert"
+            if total_skipped:
+                message += (
+                    f"; {total_skipped} shape(s) cannot become boxes "
+                    "(points, lines or locked)"
+                )
+            self.status_bar.showMessage(message, 6000)
+
+        if current_changed:
+            self._afterShapeHistoryChange()
+        self._refreshConvertToBBoxState()
+
+    # ------------------------------------------------------------------
+    # YOLO
+    # ------------------------------------------------------------------
+    def yoloService(self, model_path: str, device: str = None) -> YOLOService:
+        """Return the YOLO service for a model path + device, cached."""
+        from annotation_engine.services.device import DEVICE_AUTO
+
+        wanted = device or DEVICE_AUTO
+        key = (str(model_path), wanted)
+        service = self._yolo_services.get(key)
+        if service is None:
+            service = YOLOService(model_path, device=wanted)
+            self._yolo_services[key] = service
+        return service
+
+    def loadYoloModel(self, options: dict):
+        """Load a YOLO model in the background and report its task + classes."""
+        model_path = options.get('model_path')
+        if not model_path:
+            return
+        device = options.get('device') or 'auto'
+        dialog = self._auto_annotate_dialog
+
+        def worker(progress_callback=None):
+            service = self.yoloService(model_path, device)
+            return service.load(progress_callback)
+
+        def on_done(info: dict):
+            if dialog is not None:
+                dialog.setYoloModelInfo(info.get('task'), info.get('names') or {})
+                dialog.setYoloRunning(False)
+            self.status_bar.showMessage(
+                f"YOLO model loaded ({info.get('task')})", 3000
+            )
+
+        def on_error(message: str):
+            if dialog is not None:
+                dialog.setYoloRunning(False)
+                dialog.yolo_task_label.setText("Failed to load model")
+            QMessageBox.critical(
+                self, "YOLO Load Failed", f"Could not load the model:\n{message}"
+            )
+
+        if dialog is not None:
+            dialog.setYoloRunning(True)
+        self._runBackgroundJob(
+            'yolo_load', worker, on_done, on_error, title="Loading YOLO model",
+        )
+
+    def downloadYoloModel(self, options: dict):
+        """Download a preset YOLO checkpoint into the models folder."""
+        path = options.get('model_path')
+        if not path:
+            return
+        name = os.path.basename(path)
+        dialog = self._auto_annotate_dialog
+
+        def worker(progress_callback=None):
+            return str(download_yolo_model(
+                name, progress_callback=progress_callback
+            ))
+
+        def on_done(saved: str):
+            if dialog is not None:
+                dialog._refreshYoloModels()
+                dialog.setProgress(100, "YOLO checkpoint ready")
+            self.status_bar.showMessage(
+                f"YOLO model saved to {saved}", 5000
+            )
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self, "Download Failed",
+                f"Could not download the YOLO model:\n{message}",
+            )
+
+        if dialog is not None:
+            dialog.setYoloRunning(True)
+        self._runBackgroundJob(
+            'yolo_download', worker, on_done, on_error,
+            title=f"Downloading {name}",
+        )
+
+    def runYolo(self, options: dict):
+        """Run YOLO inference over the chosen images in the background."""
+        if not self.current_project_id:
+            return
+
+        model_path = options.get('model_path')
+        if not model_path:
+            QMessageBox.warning(self, "YOLO", "Pick a model file first.")
+            return
+        labels = [name for name in (options.get('labels') or []) if name]
+        if not labels:
+            QMessageBox.warning(self, "YOLO", "Tick at least one label.")
+            return
+
+        conf = float(options.get('conf') or 0.25)
+        iou = float(options.get('iou') or 0.45)
+        device = options.get('device') or 'auto'
+        scope = options.get('scope') or 'current'
+
+        image_ids = self._resolveScopeImageIds(
+            scope, options.get('image_ids')
+        )
+        if not image_ids:
+            self._warnEmptyScope(scope, "YOLO")
+            return
+
+        # Persist in-flight edits first: shapes are appended to saved data.
+        self._flushAutosave()
+
+        tasks = []
+        for image_id in image_ids:
+            image = get_image(image_id)
+            if not image:
+                continue
+            project = get_project(self.current_project_id)
+            if not project:
+                return
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                # Bytes are missing (a failed move or a deleted file): skip it
+                # rather than handing a model an empty path.
+                continue
+            tasks.append({
+                'image_id': image_id,
+                'image_path': image_path,
+            })
+
+        if not tasks:
+            return
+
+        def worker(progress_callback=None):
+            service = self.yoloService(model_path, device)
+            results = {}
+            total = len(tasks)
+            for index, task in enumerate(tasks):
+                def report(percent, message, _i=index):
+                    overall = int(((_i + percent / 100) / total) * 100)
+                    progress_callback(overall, message)
+                results[task['image_id']] = service.predict(
+                    task['image_path'], labels, conf, iou, report
+                )
+            return {'results': results, 'device': service.device_description}
+
+        def on_done(result: dict):
+            self._applyYoloResult(result)
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self, "YOLO Failed", f"Inference failed:\n{message}"
+            )
+
+        self._yolo_job = self._runBackgroundJob(
+            'yolo', worker, on_done, on_error, title="Running YOLO",
+        )
+
+    def _applyYoloResult(self, result: dict):
+        """Add YOLO shapes; undoable on the current image, else a write."""
+        self._applyGeneratedShapes(result, "YOLO")
+
+    # ------------------------------------------------------------------
+    # YOLO-E
+    # ------------------------------------------------------------------
+    def yoloeService(self, model_path: str, device: str = None) -> YOLOEService:
+        """Return the YOLO-E service for a model path + device, cached."""
+        from annotation_engine.services.device import DEVICE_AUTO
+
+        wanted = device or DEVICE_AUTO
+        key = (model_path, wanted)
+        service = self._yoloe_services.get(key)
+        if service is None:
+            service = YOLOEService(model_path, device=wanted)
+            self._yoloe_services[key] = service
+        return service
+
+    def runYoloe(self, options: dict):
+        """Run YOLO-E open-vocabulary segmentation in the background."""
+        if not self.current_project_id:
+            return
+
+        model_path = options.get('model_path')
+        if not model_path:
+            QMessageBox.warning(self, "YOLO-E", "Pick a model file first.")
+            return
+        mode = options.get('mode') or 'text'
+        prompts = [p for p in (options.get('prompts') or []) if p]
+
+        # Persist in-flight edits first: reference shapes are read from saved
+        # annotations, so a box drawn a moment ago must be on disk already.
+        self._flushAutosave()
+
+        visual_specs = []
+        if mode == 'visual':
+            reference_image_ids = options.get('reference_image_ids')
+            if not reference_image_ids:
+                single = options.get('reference_image_id')
+                reference_image_ids = [single] if single is not None else []
+            references = [
+                reference for reference in (
+                    materialise_reference(
+                        build_reference(self.current_project_id, int(image_id))
+                    )
+                    for image_id in reference_image_ids
+                ) if reference
+            ]
+            visual_specs = [
+                spec
+                for reference in references
+                for spec in visual_prompt_specs(reference)
+            ]
+            if not visual_specs:
+                QMessageBox.warning(
+                    self, "YOLO-E",
+                    "The selected reference has no object boxes or polygons. "
+                    "Annotate it first.",
+                )
+                return
+        elif not prompts:
+            QMessageBox.warning(self, "YOLO-E", "Enter at least one prompt.")
+            return
+
+        conf = float(options.get('conf') or 0.25)
+        iou = float(options.get('iou') or 0.45)
+        output = options.get('output') or 'polygon'
+        device = options.get('device') or 'auto'
+        scope = options.get('scope') or 'current'
+
+        image_ids = self._resolveScopeImageIds(
+            scope, options.get('image_ids')
+        )
+        if not image_ids:
+            self._warnEmptyScope(scope, "YOLO-E")
+            return
+
+        tasks = []
+        for image_id in image_ids:
+            image = get_image(image_id)
+            if not image:
+                continue
+            project = get_project(self.current_project_id)
+            if not project:
+                return
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                # Bytes are missing (a failed move or a deleted file): skip it
+                # rather than handing a model an empty path.
+                continue
+            tasks.append({
+                'image_id': image_id,
+                'image_path': image_path,
+            })
+        if not tasks:
+            return
+
+        def worker(progress_callback=None):
+            service = self.yoloeService(model_path, device)
+            # Prompts and the encoder are prepared once; every image reuses
+            # the cached prompt embeddings.
+            if mode == 'visual':
+                service.prepare_visual(
+                    visual_specs,
+                    lambda percent, message: progress_callback(
+                        int(percent * 0.15), message
+                    ),
+                )
+            else:
+                service.prepare(
+                    prompts,
+                    lambda percent, message: progress_callback(
+                        int(percent * 0.15), message
+                    ),
+                )
+            results = {}
+            total = len(tasks)
+            for index, task in enumerate(tasks):
+                def report(percent, message, _i=index):
+                    overall = int(((_i + percent / 100) / total) * 100)
+                    progress_callback(15 + int(overall * 0.85), message)
+                results[task['image_id']] = service.predict(
+                    task['image_path'], None, conf, iou, output, report
+                )
+            return {
+                'results': results,
+                'device': service.device_description,
+                'output': output,
+            }
+
+        def on_done(result: dict):
+            self._applyYoloeResult(result)
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self._auto_annotate_dialog or self, "YOLO-E Failed",
+                f"Inference failed:\n{message}"
+            )
+
+        self._yoloe_job = self._runBackgroundJob(
+            'yoloe', worker, on_done, on_error, title="Running YOLO-E",
+        )
+
+    def _applyYoloeResult(self, result: dict):
+        """Add YOLO-E shapes; undoable on the current image, else a write."""
+        self._applyGeneratedShapes(result, "YOLO-E")
+
+    # ------------------------------------------------------------------
+    # Keypoints (localise with YOLO-E/existing shapes, then extract points)
+    # ------------------------------------------------------------------
+    def dinov2Service(self, device: str = None):
+        """Return the shared DINOv2 keypoint service for a device."""
+        from annotation_engine.services.device import DEVICE_AUTO
+        from annotation_engine.services.dinov2 import DINOv2KeypointService
+
+        wanted = device or DEVICE_AUTO
+        service = self._dinov2_services.get(wanted)
+        if service is None:
+            service = DINOv2KeypointService(device=wanted)
+            self._dinov2_services[wanted] = service
+        return service
+
+    @staticmethod
+    def _pointShape(label: str, x: float, y: float, group_id) -> dict:
+        return {
+            'label': label or 'keypoint',
+            'points': [[float(x), float(y)]],
+            'group_id': group_id,
+            'description': '',
+            'shape_type': 'point',
+            'flags': {},
+            'mask': None,
+        }
+
+    def runKeypoints(self, options: dict):
+        """Run the two-stage keypoint pipeline in the background."""
+        if not self.current_project_id:
+            return
+
+        localizer = options.get('localizer') or 'text'
+        method = options.get('method') or 'dinov2'
+        model_path = options.get('model_path')
+        prompts = [p for p in (options.get('prompts') or []) if p]
+        reference_image_ids = options.get('reference_image_ids')
+        if not reference_image_ids:
+            fallback_id = options.get('reference_image_id')
+            reference_image_ids = [fallback_id] if fallback_id is not None else []
+        reference_image_ids = [int(i) for i in reference_image_ids]
+        similarity = float(options.get('similarity_threshold') or 0.35)
+        consensus = max(1, int(options.get('consensus_votes') or 1))
+        margin = max(0, int(options.get('margin') or 0))
+        centroid_label = (
+            options.get('centroid_label') or 'centroid'
+        ).strip() or 'centroid'
+        device = options.get('device') or 'auto'
+        scope = options.get('scope') or 'all'
+        # ``None`` lets the matcher detect left/right label pairs itself; an
+        # empty list turns the pairing off.
+        keypoint_pairs = (
+            None if options.get('pair_keypoints', True) else []
+        )
+
+        # Persist in-flight edits before reading anything: a reference that was
+        # annotated a moment ago (Ctrl+S return flow) must be on disk, or the
+        # worker sees the old, point-less version.
+        self._flushAutosave()
+
+        # Build one reference per selected image.  The service APIs take lists,
+        # so several references become a few-shot average.
+        references = [
+            ref for ref in (
+                materialise_reference(
+                    build_reference(self.current_project_id, image_id)
+                )
+                for image_id in reference_image_ids
+            ) if ref
+        ]
+        reference_objects = [
+            obj
+            for ref in references
+            for obj in objects_with_keypoints(ref)
+        ]
+        visual_specs = [
+            spec
+            for ref in references
+            for spec in visual_prompt_specs(ref)
+        ]
+
+        logger.info(
+            "Keypoint run: localizer=%s method=%s references=%s scope=%s "
+            "prompts=%s pairs=%s",
+            localizer, method, reference_image_ids, scope, prompts,
+            'auto' if keypoint_pairs is None else len(keypoint_pairs),
+        )
+
+        if localizer in ('text', 'visual'):
+            if not model_path:
+                QMessageBox.warning(
+                    self, "Keypoints", "Pick a YOLO-E model first."
+                )
+                return
+            if localizer == 'text' and not prompts:
+                QMessageBox.warning(
+                    self, "Keypoints", "Enter at least one prompt."
+                )
+                return
+            if localizer == 'visual' and not visual_specs:
+                QMessageBox.warning(
+                    self, "Keypoints",
+                    "The selected reference has no object boxes or polygons.",
+                )
+                return
+        if method in ('dinov2', 'both') and not reference_objects:
+            QMessageBox.information(
+                self, "Keypoints",
+                "DINOv2 matching needs at least one annotated reference "
+                "keypoint. Annotate a reference image or use the centroid "
+                "method.",
+            )
+            return
+
+        # The reference images already hold their own objects and points;
+        # re-running on them mostly duplicates work.  Current-image scope still
+        # allows an explicit run on a reference.
+        exclude_references = (
+            reference_image_ids if scope in ('all', 'selected') else ()
+        )
+        image_ids = self._resolveScopeImageIds(
+            scope,
+            options.get('image_ids'),
+            exclude_ids=exclude_references,
+        )
+        if not image_ids:
+            if scope == 'selected':
+                QMessageBox.information(
+                    self, "Keypoints",
+                    "Every selected image is already a reference. Switch "
+                    "“Images” to “Current image” to re-run on one of them.",
+                )
+            elif scope == 'all':
+                QMessageBox.information(
+                    self, "Keypoints",
+                    "Every project image is already a reference. Switch "
+                    "“Images” to “Current image” to re-run on one of them.",
+                )
+            else:
+                QMessageBox.warning(
+                    self, "No Image",
+                    "Open an image before running keypoints.",
+                )
+            return
+
+        tasks = []
+        project = get_project(self.current_project_id)
+        if not project:
+            return
+        for image_id in image_ids:
+            image = get_image(image_id)
+            if not image:
+                continue
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                continue
+            task = {
+                'image_id': image_id,
+                'filename': image.get('filename') or str(image_id),
+                'image_path': image_path,
+            }
+            if localizer == 'existing':
+                annotation = get_annotation(image_id)
+                shapes = (
+                    list(annotation['data'].get('shapes') or [])
+                    if annotation else []
+                )
+                task['objects'] = [
+                    shape for shape in shapes if is_object_shape(shape)
+                ]
+                task['shapes'] = shapes
+            tasks.append(task)
+        if not tasks:
+            return
+
+        # "Already-drawn objects" never detects anything: it only attaches
+        # keypoints to objects already annotated on each target image.  When no
+        # target has one, the run is guaranteed to write nothing, so explain
+        # that instead of grinding through every image and reporting "no match".
+        if localizer == 'existing':
+            with_objects = [task for task in tasks if task.get('objects')]
+            if not with_objects:
+                QMessageBox.warning(
+                    self._auto_annotate_dialog or self,
+                    "Keypoints",
+                    "“Already-drawn objects” only adds keypoints to objects "
+                    "that are already annotated on each target image. None of "
+                    f"the {len(tasks)} target image(s) has an object shape, so "
+                    "there is nothing to attach points to.\n\n"
+                    "Switch “Localize with” to “YOLO-E visual reference” (or "
+                    "“YOLO-E text prompts”) to detect objects first.",
+                )
+                return
+
+        def worker(progress_callback=None):
+            service = None
+            prepare_end = 0
+            if localizer in ('text', 'visual'):
+                prepare_end = 20
+                service = self.yoloeService(model_path, device)
+
+                def prepare_progress(percent, message):
+                    progress_callback(int(percent * 0.20), message)
+
+                if localizer == 'visual':
+                    service.prepare_visual(visual_specs, prepare_progress)
+                else:
+                    service.prepare(prompts, prepare_progress)
+
+            dinov2 = (
+                self.dinov2Service(device)
+                if method in ('dinov2', 'both') else None
+            )
+
+            errors = []
+
+            # Stage 1: locate objects on every target image.  Prompt
+            # preparation already filled 0–20%, so localisation owns 20–50%.
+            # Reading existing shapes is quick and shares 0–10%.
+            detections = {}
+            total = len(tasks)
+            if localizer == 'existing':
+                stage_one_start, stage_one_end = 0, 10
+            else:
+                stage_one_start, stage_one_end = prepare_end, 50
+            stage_two_start = stage_one_end
+            for index, task in enumerate(tasks):
+                if localizer == 'existing':
+                    detections[task['image_id']] = task['objects']
+                    progress_callback(
+                        stage_one_start
+                        + int(
+                            ((index + 1) / total)
+                            * (stage_one_end - stage_one_start)
+                        ),
+                        f"Reading objects {index + 1}/{total}",
+                    )
+                    continue
+
+                def stage_one(percent, message, _i=index):
+                    overall = (_i + percent / 100) / total
+                    progress_callback(
+                        stage_one_start
+                        + int(overall * (stage_one_end - stage_one_start)),
+                        message,
+                    )
+
+                try:
+                    shapes = service.predict(
+                        task['image_path'], None,
+                        float(options.get('conf') or 0.25),
+                        float(options.get('iou') or 0.45),
+                        'polygon', stage_one,
+                    )
+                except Exception as exc:  # one bad image must not stop the run
+                    logger.exception(
+                        "YOLO-E localisation failed for %s", task['image_path']
+                    )
+                    errors.append({
+                        'image_id': task['image_id'],
+                        'filename': task['filename'],
+                        'stage': 'localise',
+                        'message': str(exc),
+                    })
+                    detections[task['image_id']] = []
+                    continue
+                detections[task['image_id']] = self._dedupeObjectShapes([
+                    shape for shape in shapes if is_object_shape(shape)
+                ])
+
+            # Stage 2: extract keypoints for each detected/existing object.
+            results = {}
+            empty_images = []
+            objects_found = 0
+            images_with_objects = 0
+            images_without_objects = []
+            pair_collapsed = 0
+            for index, task in enumerate(tasks):
+                objects = detections.get(task['image_id']) or []
+                objects_found += len(objects)
+                if objects:
+                    images_with_objects += 1
+                else:
+                    images_without_objects.append(task['image_id'])
+                existing_shapes = task.get('shapes') or []
+                next_id = next_group_id(
+                    list(existing_shapes)
+                    + (objects if localizer != 'existing' else [])
+                )
+                new_shapes = []
+                updates = []
+                point_count = 0
+
+                for object_index, object_shape in enumerate(objects):
+                    try:
+                        polygon = shape_polygon(object_shape)
+                        bbox = shape_bbox(object_shape)
+                        label = object_shape.get('label') or 'object'
+                        group_id = object_shape.get('group_id')
+
+                        if group_id is None:
+                            group_id = next_id
+                            next_id += 1
+
+                        if localizer == 'existing':
+                            updates.append({
+                                'label': label,
+                                'bbox': bbox,
+                                'group_id': group_id,
+                            })
+                        else:
+                            object_shape['group_id'] = group_id
+                            new_shapes.append(object_shape)
+
+                        if method in ('centroid', 'both') and polygon:
+                            centre = polygon_centroid(polygon)
+                            if centre is not None:
+                                new_shapes.append(self._pointShape(
+                                    centroid_label, centre[0], centre[1],
+                                    group_id,
+                                ))
+                                point_count += 1
+
+                        if dinov2 is not None and polygon:
+                            candidates = [
+                                ref for ref in reference_objects
+                                if (ref.get('label') or '').lower()
+                                == label.lower()
+                            ]
+                            if not candidates:
+                                # Few-shot references may word the class
+                                # differently from the detector prompt.  Only
+                                # borrow across labels when the references all
+                                # describe one class; mixing classes would move
+                                # a wheel onto a person.
+                                reference_labels = {
+                                    (ref.get('label') or '').lower()
+                                    for ref in reference_objects
+                                }
+                                if len(reference_labels) == 1:
+                                    candidates = reference_objects
+                            matches = dinov2.match_in_object(
+                                task['image_path'], polygon, candidates,
+                                similarity_threshold=similarity,
+                                margin=margin,
+                                progress_callback=None,
+                                pairs=keypoint_pairs,
+                            )
+                            minimum_votes = min(consensus, len(candidates))
+                            for match in matches:
+                                if match.get('votes', 1) < minimum_votes:
+                                    continue
+                                if match.get('collapsed'):
+                                    pair_collapsed += 1
+                                new_shapes.append(self._pointShape(
+                                    match['label'], match['x'], match['y'],
+                                    group_id,
+                                ))
+                                point_count += 1
+                    except Exception as exc:
+                        # Keep whatever this object already produced (its
+                        # outline and centroid) and move on to the next one.
+                        logger.exception(
+                            "Keypoint extraction failed for %s object %s",
+                            task['image_path'], object_index,
+                        )
+                        errors.append({
+                            'image_id': task['image_id'],
+                            'filename': task['filename'],
+                            'stage': 'keypoints',
+                            'message': str(exc),
+                        })
+
+                if new_shapes or updates:
+                    results[task['image_id']] = {
+                        'shapes': new_shapes,
+                        'updates': updates,
+                        'points': point_count,
+                        'objects': len(objects),
+                    }
+                else:
+                    empty_images.append(task['image_id'])
+
+                progress_callback(
+                    stage_two_start
+                    + int(
+                        ((index + 1) / total) * (100 - stage_two_start)
+                    ),
+                    f"Extracting keypoints {index + 1}/{total}",
+                )
+
+            logger.info(
+                "Keypoint run finished: %s image(s) with shapes, %s empty, "
+                "%s error(s)",
+                len(results), len(empty_images), len(errors),
+            )
+            return {
+                'results': results,
+                'empty_images': empty_images,
+                'errors': errors,
+                'task_count': len(tasks),
+                'reference_count': len(references),
+                'reference_names': [
+                    ref.get('filename') for ref in references
+                ],
+                'localizer': localizer,
+                'method': method,
+                'similarity': similarity,
+                'conf': float(options.get('conf') or 0.25),
+                'objects_found': objects_found,
+                'images_with_objects': images_with_objects,
+                'images_without_objects': images_without_objects,
+                'pair_collapsed': pair_collapsed,
+                'device': (
+                    service.device_description if service is not None
+                    else (dinov2.device if dinov2 is not None else '')
+                ),
+            }
+
+        def on_done(result: dict):
+            self._applyKeypointResult(result)
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self._auto_annotate_dialog or self, "Keypoints Failed",
+                f"Keypoint transfer failed:\n{message}",
+            )
+
+        self._keypoint_job = self._runBackgroundJob(
+            'dinov2_keypoint', worker, on_done, on_error,
+            title="Extracting keypoints",
+        )
+
+    def _applyKeypointResult(self, result: dict):
+        """Merge generated points and object-group updates into annotations.
+
+        The results are written synchronously (not left to the autosave timer)
+        and the window jumps to an image that actually received shapes, so the
+        user sees the transfer immediately instead of staring at a reference
+        image that was deliberately skipped.
+        """
+        results = result.get('results') or {}
+        added_points = 0
+        grouped_objects = 0
+        others_changed = False
+        current_changed = False
+        touched_images: List[int] = []
+
+        # Persist other images first and the open one last: saving the open
+        # image refreshes labels and the grid, so it sees every other write.
+        ordered = sorted(
+            results.items(),
+            key=lambda item: item[0] == self.current_image_id,
+        )
+        for image_id, payload in ordered:
+            new_shapes = payload.get('shapes') or []
+            updates = payload.get('updates') or []
+            if not new_shapes and not updates:
+                continue
+            image = get_image(image_id)
+            if not image:
+                continue
+
+            if image_id == self.current_image_id:
+                shapes = self.canvas.getShapesData()
+            else:
+                annotation = get_annotation(image_id)
+                shapes = (
+                    list(annotation['data'].get('shapes') or [])
+                    if annotation else []
+                )
+
+            for update in updates:
+                index = self._findShapeIndex(shapes, update)
+                if index is not None:
+                    shapes[index]['group_id'] = update['group_id']
+                    grouped_objects += 1
+
+            for shape in new_shapes:
+                if shape.get('shape_type') == 'point':
+                    if self._hasEquivalentPoint(shapes, shape):
+                        continue
+                    shapes.append(shape)
+                    added_points += 1
+                    continue
+                # Object shapes are re-detected on every run; keep one copy so
+                # repeated runs do not stack identical polygons.
+                if self._hasEquivalentObject(shapes, shape):
+                    continue
+                shapes.append(shape)
+                grouped_objects += 1
+
+            if image_id == self.current_image_id:
+                self.canvas.applyShapes(shapes)
+                # Persist now: relying on the 400 ms autosave timer means a
+                # quick image switch can drop the freshly generated shapes.
+                self.saveAnnotation(silent=True)
+                current_changed = True
+            else:
+                self._saveShapesForImage(image, shapes)
+                others_changed = True
+            touched_images.append(image_id)
+
+        if others_changed and not current_changed:
+            self._syncGridAnnotations()
+
+        produced = bool(added_points or grouped_objects)
+        message = self._keypointSummary(
+            result, added_points, grouped_objects
+        )
+
+        # While Auto Annotate is open it is application-modal, so any message
+        # box must be parented to it or the user cannot dismiss it.
+        parent = self._auto_annotate_dialog or self
+
+        if not produced:
+            # Nothing was written: keep the dialog open so the user can lower
+            # the similarity or widen the scope without starting over.
+            self.status_bar.showMessage(message, 15000)
+            QMessageBox.information(
+                parent, "Keypoints",
+                message + self._keypointDiagnostics(result),
+            )
+            return
+
+        # Close the modal dialog; otherwise the canvas update is invisible.
+        dialog = self._auto_annotate_dialog
+        if dialog is not None:
+            dialog.accept()
+
+        target = self._keypointTargetImage(touched_images)
+        if target is not None and target != self.current_image_id:
+            self.loadImage(target)
+
+        # After navigation: loadImage writes its own status line.
+        self.status_bar.showMessage(message, 15000)
+
+        errors = result.get('errors') or []
+        if errors:
+            # The dialog is closed by now, so the main window is the parent.
+            QMessageBox.warning(
+                self, "Keypoints Finished With Errors",
+                message + self._keypointErrorDetails(errors),
+            )
+
+    def _keypointTargetImage(self, image_ids: List[int]) -> Optional[int]:
+        """Pick the image to show after a run: current one if it changed."""
+        if not image_ids:
+            return None
+        if self.current_image_id in image_ids:
+            return self.current_image_id
+        return image_ids[0]
+
+    @staticmethod
+    def _keypointModeLabel(result: dict) -> str:
+        """Short human-readable description of the pipeline that ran."""
+        localizers = {
+            'text': 'text prompts',
+            'visual': 'visual reference',
+            'existing': 'already-drawn objects',
+        }
+        methods = {
+            'centroid': 'centroid',
+            'dinov2': 'DINOv2',
+            'both': 'centroid + DINOv2',
+        }
+        localizer = localizers.get(result.get('localizer') or 'text')
+        method = methods.get(result.get('method') or 'dinov2')
+        if localizer and method:
+            return f"{localizer} · {method}"
+        return localizer or method or ""
+
+    @classmethod
+    def _keypointSummary(
+        cls, result: dict, added_points: int, grouped_objects: int
+    ) -> str:
+        device = result.get('device')
+        suffix = f" on {device}" if device else ""
+        mode = cls._keypointModeLabel(result)
+        prefix = f"Keypoints ({mode})" if mode else "Keypoints"
+        empty = result.get('empty_images') or []
+        errors = result.get('errors') or []
+        processed = len(result.get('results') or {})
+        without_objects = result.get('images_without_objects') or []
+        detail = []
+        if processed:
+            detail.append(f"{processed} image(s)")
+        if result.get('reference_count'):
+            detail.append(f"{result['reference_count']} reference(s)")
+        if empty:
+            detail.append(f"{len(empty)} with no match")
+        elif without_objects:
+            detail.append(f"{len(without_objects)} without objects")
+        if errors:
+            detail.append(f"{len(errors)} failed")
+        summary = f" ({', '.join(detail)})" if detail else ""
+
+        if added_points or grouped_objects:
+            return (
+                f"{prefix} added {added_points} point(s), linked "
+                f"{grouped_objects} object(s){summary}{suffix}"
+            )
+        return f"{prefix} produced no new shapes{summary}{suffix}"
+
+    @classmethod
+    def _keypointDiagnostics(cls, result: dict) -> str:
+        """Explain a run that wrote nothing, without guessing."""
+        lines = []
+        references = result.get('reference_names') or []
+        if references:
+            lines.append(
+                "Reference(s): " + ", ".join(
+                    str(name) for name in references if name
+                )
+            )
+        if result.get('task_count'):
+            lines.append(f"Images processed: {result['task_count']}")
+
+        localizer = result.get('localizer') or 'text'
+        objects_found = int(result.get('objects_found') or 0)
+        empty = result.get('empty_images') or []
+        errors = result.get('errors') or []
+
+        if empty and objects_found:
+            lines.append(
+                "Objects were localized, but no keypoint matched in: "
+                f"{len(empty)} image(s)"
+            )
+        elif empty:
+            lines.append(f"No object localized in: {len(empty)} image(s)")
+        if errors:
+            lines.append(f"Errors: {len(errors)} (see the log for details)")
+
+        collapsed = int(result.get('pair_collapsed') or 0)
+        if collapsed:
+            lines.append(
+                f"{collapsed} left/right pair(s) put both eyes on the same "
+                "spot and were saved as one point. That happens when the "
+                "references mix viewpoints (frontal with profile) or the "
+                "second eye is occluded; use references that all face the "
+                "same way."
+            )
+
+        if objects_found:
+            similarity = result.get('similarity')
+            threshold = (
+                f" (currently {similarity:.2f})"
+                if isinstance(similarity, (int, float)) else ""
+            )
+            lines.append(
+                "Objects were found, so localization is working. Lower "
+                f"Similarity{threshold}, raise Consensus if several references "
+                "are ticked, or switch the method to “Both” so centroid points "
+                "are written even when DINOv2 finds nothing."
+            )
+        elif localizer == 'existing':
+            lines.append(
+                "“Already-drawn objects” does not detect anything; it only "
+                "adds keypoints to objects already annotated on each target "
+                "image. None of these images has one. Switch “Localize with” "
+                "to “YOLO-E visual reference” or “YOLO-E text prompts” to "
+                "detect objects first."
+            )
+        else:
+            lines.append(
+                "The localizer found no objects. Lower the detection "
+                "confidence, make sure the reference boxes tightly frame the "
+                "object, or switch Images to “Current image” to test one image "
+                "first."
+            )
+        return "\n\n" + "\n".join(lines)
+
+    @staticmethod
+    def _keypointErrorDetails(errors: List[dict]) -> str:
+        lines = []
+        for error in errors[:5]:
+            name = error.get('filename') or error.get('image_id')
+            lines.append(f"• {name}: {error.get('message')}")
+        if len(errors) > 5:
+            lines.append(f"…and {len(errors) - 5} more (see the log).")
+        return "\n\n" + "\n".join(lines)
+
+    @classmethod
+    def _hasEquivalentObject(cls, shapes: List[dict], candidate: dict) -> bool:
+        """Whether an equivalent object outline is already annotated."""
+        label = candidate.get('label')
+        new_bounds = cls._polygonBounds(candidate.get('points') or [])
+        if new_bounds is None:
+            return False
+        for shape in shapes:
+            if (shape.get('shape_type') or '') == 'point':
+                continue
+            if (shape.get('label') or '') != label:
+                continue
+            bounds = cls._polygonBounds(shape.get('points') or [])
+            if bounds is None:
+                continue
+            if all(
+                abs(a - b) <= cls.POLYGON_MATCH_TOLERANCE
+                for a, b in zip(bounds, new_bounds)
+            ):
+                return True
+            # A re-run can shift a mask outline by more than the 2 px bound
+            # tolerance; an almost-identical box is the same object.
+            if cls._bboxIou(bounds, new_bounds) >= 0.9:
+                return True
+        return False
+
+    @staticmethod
+    def _bboxIou(a: List[float], b: List[float]) -> float:
+        """Intersection-over-union of two ``[x1, y1, x2, y2]`` boxes."""
+        width = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+        height = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+        intersection = width * height
+        if intersection <= 0:
+            return 0.0
+        area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+        area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+        union = area_a + area_b - intersection
+        return intersection / union if union else 0.0
+
+    @classmethod
+    def _dedupeObjectShapes(
+        cls, shapes: List[dict], iou_threshold: float = 0.8
+    ) -> List[dict]:
+        """Drop near-identical detections of the same label.
+
+        YOLO-E occasionally emits two masks for one object (slightly different
+        outlines).  NMS works on boxes, so overlapping masks can slip through;
+        anything above ``iou_threshold`` on the same label is one object.
+        """
+        kept: List[dict] = []
+        kept_bounds: List[Optional[List[float]]] = []
+        for shape in shapes:
+            bounds = shape_bbox(shape)
+            duplicate = False
+            for other, other_bounds in zip(kept, kept_bounds):
+                if (other.get('label') or '') != (shape.get('label') or ''):
+                    continue
+                if bounds is None or other_bounds is None:
+                    continue
+                if cls._bboxIou(bounds, other_bounds) >= iou_threshold:
+                    duplicate = True
+                    break
+            if not duplicate:
+                kept.append(shape)
+                kept_bounds.append(bounds)
+        return kept
+
+    @classmethod
+    def _findShapeIndex(cls, shapes: List[dict], update: dict):
+        """Locate an existing object by label + bounds."""
+        bbox = update.get('bbox')
+        label = update.get('label')
+        if not bbox:
+            return None
+        for index, shape in enumerate(shapes):
+            if (shape.get('shape_type') or '') == 'point':
+                continue
+            if (shape.get('label') or '') != label:
+                continue
+            bounds = cls._polygonBounds(shape.get('points') or [])
+            if bounds is None:
+                continue
+            if all(
+                abs(a - b) <= cls.POLYGON_MATCH_TOLERANCE
+                for a, b in zip(bounds, bbox)
+            ):
+                return index
+        return None
+
+    @classmethod
+    def _hasEquivalentPoint(cls, shapes: List[dict], point: dict) -> bool:
+        """Whether a point with this label already exists nearby."""
+        points = point.get('points') or []
+        if not points:
+            return False
+        x, y = float(points[0][0]), float(points[0][1])
+        label = point.get('label')
+        for shape in shapes:
+            if (shape.get('shape_type') or '') != 'point':
+                continue
+            if (shape.get('label') or '') != label:
+                continue
+            existing = shape.get('points') or []
+            if not existing:
+                continue
+            ex, ey = float(existing[0][0]), float(existing[0][1])
+            if abs(ex - x) <= 2.0 and abs(ey - y) <= 2.0:
+                return True
+        return False
+
+    def _applyGeneratedShapes(self, result: dict, engine: str) -> int:
+        """Shared shape write-back for the auto-annotation services.
+
+        Shapes for the open image go through the canvas so they are undoable;
+        other images are written straight to the database and label file.
+        """
+        results = result.get('results') or {}
+        added = 0
+        others_changed = False
+        current_changed = False
+
+        # Open image last: saving it refreshes labels and the grid, so it must
+        # see every other image's write first.
+        ordered = sorted(
+            results.items(),
+            key=lambda item: item[0] == self.current_image_id,
+        )
+        for image_id, shapes in ordered:
+            if not shapes:
+                continue
+            image = get_image(image_id)
+            if not image:
+                continue
+
+            if image_id == self.current_image_id:
+                self.canvas.appendShapes(shapes)
+                self.saveAnnotation(silent=True)
+                current_changed = True
+            else:
+                annotation = get_annotation(image_id)
+                existing = annotation['data'].get('shapes', []) if annotation else []
+                self._saveShapesForImage(image, list(existing) + list(shapes))
+                others_changed = True
+            added += len(shapes)
+
+        if others_changed and not current_changed:
+            self._syncGridAnnotations()
+
+        device = result.get('device')
+        suffix = f" on {device}" if device else ""
+        if added:
+            self.status_bar.showMessage(
+                f"{engine} added {added} shape(s){suffix}", 6000
+            )
+        else:
+            self.status_bar.showMessage(
+                f"{engine} produced no detections", 5000
+            )
+        return added
+
+    def downloadYoloeModel(self, options: dict):
+        """Download a preset YOLO-E checkpoint into the models folder."""
+        path = options.get('model_path')
+        if not path:
+            return
+        name = os.path.basename(path)
+        dialog = self._auto_annotate_dialog
+
+        def worker(progress_callback=None):
+            return str(download_yolo_model(
+                name, progress_callback=progress_callback
+            ))
+
+        def on_done(saved: str):
+            if dialog is not None:
+                dialog._refreshYoloeModels()
+                dialog.setProgress(100, "YOLO-E checkpoint ready")
+            self.status_bar.showMessage(
+                f"YOLO-E model saved to {saved}", 5000
+            )
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self, "Download Failed",
+                f"Could not download the YOLO-E model:\n{message}",
+            )
+
+        if dialog is not None:
+            dialog.setYoloeRunning(True)
+        self._runBackgroundJob(
+            'yoloe_download', worker, on_done, on_error,
+            title=f"Downloading {name}",
+        )
+
+    def downloadYoloeTextEncoder(self, options: dict):
+        """Download the MobileCLIP text encoder YOLO-E needs for prompts."""
+        variant = options.get('variant') or 'mobileclip2:b'
+        dialog = self._auto_annotate_dialog
+
+        def worker(progress_callback=None):
+            return str(ensure_yoloe_text_encoder(
+                variant, progress_callback=progress_callback
+            ))
+
+        def on_done(saved: str):
+            if dialog is not None:
+                dialog.refreshYoloeStatus()
+                dialog.setProgress(100, "YOLO-E text encoder ready")
+            self.status_bar.showMessage(
+                f"YOLO-E text encoder saved to {saved}", 5000
+            )
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self, "Download Failed",
+                f"Could not download the YOLO-E text encoder:\n{message}",
+            )
+
+        if dialog is not None:
+            dialog.setYoloeRunning(True)
+        self._runBackgroundJob(
+            'yoloe_encoder_download', worker, on_done, on_error,
+            title="Downloading YOLO-E text encoder",
+        )
+
+    # ------------------------------------------------------------------
+    # Grounding DINO
+    # ------------------------------------------------------------------
+    def _hfApiKey(self) -> str:
+        encrypted = get_setting('hf_api_key_encrypted', '') or ''
+        return self.encryption.decrypt(encrypted) if encrypted else ''
+
+    def groundingDinoMode(self) -> str:
+        if self._grounding_dino_mode is None:
+            self._grounding_dino_mode = grounding_dino_mode()
+        return self._grounding_dino_mode
+
+    def localGroundingDinoService(self, device: str = None):
+        from annotation_engine.services.device import DEVICE_AUTO
+
+        key = device or DEVICE_AUTO
+        service = self._local_grounding_dino.get(key)
+        if service is None:
+            service = LocalGroundingDINOService(device=key)
+            self._local_grounding_dino[key] = service
+        return service
+
+    def runGroundingDINO(self, options: dict):
+        """Run Grounding DINO (local GPU or HF cloud) in the background."""
+        if not self.current_project_id:
+            return
+        prompts = [p for p in (options.get('prompts') or []) if p]
+        if not prompts:
+            return
+        threshold = float(options.get('threshold') or 0.3)
+        device = options.get('device') or 'auto'
+        scope = options.get('scope') or 'current'
+        mode = options.get('mode') or self.groundingDinoMode()
+
+        api_key = ''
+        if mode == 'cloud':
+            api_key = self._hfApiKey()
+            if not api_key:
+                QMessageBox.warning(
+                    self, "Grounding DINO",
+                    "Cloud mode requires a Hugging Face API key.\n"
+                    "Set it in Settings → API Keys.",
+                )
+                return
+            scope = 'current'  # cloud processes one image at a time
+
+        image_ids = self._resolveScopeImageIds(
+            scope, options.get('image_ids')
+        )
+        if not image_ids:
+            self._warnEmptyScope(scope, "Grounding DINO")
+            return
+
+        self._flushAutosave()
+
+        tasks = []
+        for image_id in image_ids:
+            image = get_image(image_id)
+            if not image:
+                continue
+            project = get_project(self.current_project_id)
+            if not project:
+                return
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                # Bytes are missing (a failed move or a deleted file): skip it
+                # rather than handing a model an empty path.
+                continue
+            tasks.append({
+                'image_id': image_id,
+                'image_path': image_path,
+            })
+        if not tasks:
+            return
+
+        text_prompt = ', '.join(prompts)
+
+        def worker(progress_callback=None):
+            if mode == 'local':
+                service = self.localGroundingDinoService(device)
+                device_label = service.device_description
+            else:
+                service = GroundingDINOSync(api_key)
+                device_label = 'cloud'
+            results = {}
+            total = len(tasks)
+            for i, task in enumerate(tasks):
+                def report(percent, message, _i=i):
+                    overall = int(((_i + percent / 100) / total) * 100)
+                    progress_callback(overall, message)
+                try:
+                    if mode == 'local':
+                        dets = service.detect(task['image_path'], prompts, threshold, report)
+                    else:
+                        dets = service.detect(task['image_path'], text_prompt, threshold, report)
+                    results[task['image_id']] = dets
+                except Exception as exc:
+                    logger.warning(
+                        "Grounding DINO failed on image %s: %s", task['image_id'], exc
+                    )
+                    results[task['image_id']] = []
+            return {'results': results, 'mode': mode, 'device': device_label}
+
+        def on_done(result: dict):
+            self._applyGroundingDinoResult(result)
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self, "Grounding DINO Failed", f"Inference failed:\n{message}"
+            )
+
+        self._grounding_dino_job = self._runBackgroundJob(
+            'grounding_dino', worker, on_done, on_error,
+            title="Running Grounding DINO",
+        )
+
+    def _applyGroundingDinoResult(self, result: dict):
+        """Add detected rectangles; undoable current, direct write for others."""
+        results = result.get('results') or {}
+        added = 0
+        others_changed = False
+        current_changed = False
+        ordered = sorted(
+            results.items(),
+            key=lambda item: item[0] == self.current_image_id,
+        )
+        for image_id, detections in ordered:
+            if not detections:
+                continue
+            image = get_image(image_id)
+            if not image:
+                continue
+
+            shapes = []
+            for det in detections:
+                box = det.get('box') or []
+                if len(box) < 4:
+                    continue
+                x1, y1, x2, y2 = box[:4]
+                shapes.append({
+                    'label': det.get('label') or 'object',
+                    'points': [[x1, y1], [x2, y2]],
+                    'group_id': None,
+                    'description': '',
+                    'shape_type': 'rectangle',
+                    'flags': {},
+                    'mask': None,
+                })
+            if not shapes:
+                continue
+
+            if image_id == self.current_image_id:
+                self.canvas.appendShapes(shapes)
+                self.saveAnnotation(silent=True)
+                current_changed = True
+            else:
+                annotation = get_annotation(image_id)
+                existing = annotation['data'].get('shapes', []) if annotation else []
+                self._saveShapesForImage(image, list(existing) + shapes)
+                others_changed = True
+            added += len(shapes)
+
+        if others_changed and not current_changed:
+            self._syncGridAnnotations()
+
+        mode = result.get('mode')
+        if added:
+            self.status_bar.showMessage(
+                f"Grounding DINO added {added} shape(s) ({mode})", 6000
+            )
+        else:
+            self.status_bar.showMessage("Grounding DINO found no objects", 5000)
+
+    # ------------------------------------------------------------------
+    # Prompt OBB (Grounding DINO -> MobileSAM -> min-area rotated box)
+    # ------------------------------------------------------------------
+    def runPromptObb(self, options: dict):
+        """Run the Grounding DINO → MobileSAM → oriented-box pipeline.
+
+        DINO supplies an axis-aligned box per prompted object, MobileSAM turns
+        each box into a mask, and ``cv2.minAreaRect`` fits the mask's tight
+        rotated rectangle.  The mask is what supplies the geometry; neither
+        model knows which way the object faces.
+        """
+        if not self.current_project_id:
+            return
+        prompts = [p for p in (options.get('prompts') or []) if p]
+        if not prompts:
+            return
+
+        threshold = float(options.get('threshold') or 0.3)
+        min_mask_score = float(options.get('min_mask_score') or 0.0)
+        fallback_box = bool(options.get('fallback_box', True))
+        device = options.get('device') or 'auto'
+        scope = options.get('scope') or 'current'
+        mode = options.get('mode') or self.groundingDinoMode()
+
+        api_key = ''
+        if mode == 'cloud':
+            api_key = self._hfApiKey()
+            if not api_key:
+                QMessageBox.warning(
+                    self, "Prompt OBB",
+                    "Cloud mode requires a Hugging Face API key.\n"
+                    "Set it in Settings → API Keys.",
+                )
+                return
+            scope = 'current'  # cloud processes one image at a time
+
+        image_ids = self._resolveScopeImageIds(
+            scope, options.get('image_ids')
+        )
+        if not image_ids:
+            self._warnEmptyScope(scope, "Prompt OBB")
+            return
+
+        self._flushAutosave()
+
+        tasks = []
+        for image_id in image_ids:
+            image = get_image(image_id)
+            if not image:
+                continue
+            project = get_project(self.current_project_id)
+            if not project:
+                return
+            image_path = self._resolveImagePath(image, project)
+            if not image_path:
+                # Bytes are missing (a failed move or a deleted file): skip it
+                # rather than handing a model an empty path.
+                continue
+            tasks.append({
+                'image_id': image_id,
+                'image_path': image_path,
+            })
+        if not tasks:
+            return
+
+        text_prompt = ', '.join(prompts)
+
+        def worker(progress_callback=None):
+            if mode == 'local':
+                detector = self.localGroundingDinoService(device)
+                device_label = detector.device_description
+            else:
+                detector = GroundingDINOSync(api_key)
+                device_label = 'cloud'
+            segmenter = self.mobileSamService(device)
+            results = {}
+            fallback_count = 0
+            dropped_count = 0
+            total = len(tasks)
+
+            for index, task in enumerate(tasks):
+                def report(percent, message, _i=index):
+                    overall = int(((_i + percent / 100) / total) * 100)
+                    progress_callback(overall, message)
+
+                # DINO owns the first 45% of an image and MobileSAM the rest:
+                # a mask cannot exist before its box does.
+                def detect_report(percent, message, _report=report):
+                    _report(int(percent * 0.45), message)
+
+                def segment_report(percent, message, _report=report):
+                    _report(45 + int(percent * 0.55), message)
+
+                shapes = []
+                try:
+                    if mode == 'local':
+                        detections = detector.detect(
+                            task['image_path'], prompts, threshold,
+                            detect_report,
+                        )
+                    else:
+                        detections = detector.detect(
+                            task['image_path'], text_prompt, threshold,
+                            detect_report,
+                        )
+                    usable = [
+                        (det.get('box') or [], det.get('label') or 'object')
+                        for det in detections
+                        if len(det.get('box') or []) >= 4
+                    ]
+                    if usable:
+                        entries = segmenter.segment_oriented(
+                            task['image_path'],
+                            [box[:4] for box, _ in usable],
+                            [label for _, label in usable],
+                            segment_report,
+                            min_score=min_mask_score,
+                        )
+                        used = set()
+                        for prompt_index, label, corners in entries:
+                            used.add(prompt_index)
+                            shapes.append(oriented_shape(label, corners))
+                        missing = len(usable) - len(used)
+                        if missing:
+                            if fallback_box:
+                                for prompt_index, (box, label) in enumerate(usable):
+                                    if prompt_index in used:
+                                        continue
+                                    shapes.append(
+                                        fallback_rectangle_shape(label, box)
+                                    )
+                                fallback_count += missing
+                            else:
+                                dropped_count += missing
+                except Exception as exc:
+                    # One unreadable image must not abort a multi-image run.
+                    logger.warning(
+                        "Prompt OBB failed on image %s: %s",
+                        task['image_id'], exc,
+                    )
+                    shapes = []
+
+                results[task['image_id']] = shapes
+
+            return {
+                'results': results,
+                'mode': mode,
+                'device': device_label,
+                'fallback_count': fallback_count,
+                'dropped_count': dropped_count,
+            }
+
+        def on_done(result: dict):
+            added = self._applyGeneratedShapes(result, "Prompt OBB")
+            notes = []
+            fallbacks = result.get('fallback_count') or 0
+            dropped = result.get('dropped_count') or 0
+            if fallbacks:
+                notes.append(f"{fallbacks} box(es) kept axis-aligned")
+            if dropped:
+                notes.append(f"{dropped} box(es) dropped (no mask)")
+            if added and notes:
+                self.status_bar.showMessage(
+                    f"Prompt OBB added {added} shape(s); " + ", ".join(notes),
+                    6000,
+                )
+
+        def on_error(message: str):
+            QMessageBox.critical(
+                self, "Prompt OBB Failed", f"Inference failed:\n{message}"
+            )
+
+        self._prompt_obb_job = self._runBackgroundJob(
+            'prompt_obb', worker, on_done, on_error,
+            title="Running Prompt OBB",
+        )

@@ -110,6 +110,7 @@ check("local detect labels each prompt",
 
 # ------------------------------------------------------- result application
 import annotation_engine.ui.main_window as mw
+import annotation_engine.ui.main_window_mixins.auto_annotate as mw_auto
 
 mw.MainWindow.showWelcomeDialog = lambda self: None
 mw.MainWindow._prewarmAutoAnnotate = lambda self: None
@@ -181,8 +182,8 @@ class FakeSync:
         return [{"label": "cat", "score": 0.9, "box": [1, 1, 9, 9]}]
 
 
-original_sync = mw.GroundingDINOSync
-mw.GroundingDINOSync = FakeSync
+original_sync = mw_auto.GroundingDINOSync
+mw_auto.GroundingDINOSync = FakeSync
 FakeSync.calls = []
 window._grounding_dino_mode = "cloud"
 window._hfApiKey = lambda: "test-key"
@@ -201,7 +202,7 @@ if FakeSync.calls:
     check("cloud processes the current image",
           FakeSync.calls[0]["path"].endswith("a.png"), FakeSync.calls[0]["path"])
 
-mw.GroundingDINOSync = original_sync
+mw_auto.GroundingDINOSync = original_sync
 
 window.annotations_dirty = False
 window.close()
@@ -210,13 +211,13 @@ window.close()
 # ----------------------------------------------------------- dialog scope gate
 import annotation_engine.ui.dialogs.auto_annotate as aa
 
-aa.grounding_dino_mode = lambda: "cloud"
+aa.grounding_dino_tab.grounding_dino_mode = lambda: "cloud"
 dialog = aa.AutoAnnotateDialog()
 check("cloud mode disables all-images scope", not dialog.gdino_scope.isEnabled())
 check("cloud mode scope is current", dialog.gdino_scope.currentData() == "current")
 dialog.close()
 
-aa.grounding_dino_mode = lambda: "local"
+aa.grounding_dino_tab.grounding_dino_mode = lambda: "local"
 dialog = aa.AutoAnnotateDialog()
 check("local mode enables all-images scope", dialog.gdino_scope.isEnabled())
 check("local mode offers a disabled selected-images scope",
