@@ -103,7 +103,7 @@ class ExportMixin:
                         progress_callback(overall, message)
 
                 if options.get('want_yolo'):
-                    ok = service.export_yolo(
+                    service.export_yolo(
                         output_dir / 'yolo',
                         use_split=options.get('use_split', True),
                         split_distribution=options.get('split_distribution'),
@@ -117,17 +117,13 @@ class ExportMixin:
                         ),
                         progress_callback=report,
                     )
-                    if not ok:
-                        raise RuntimeError("YOLO export failed")
                 step += 1
                 if options.get('want_labelme'):
-                    ok = service.export_labelme(
+                    service.export_labelme(
                         output_dir / 'labelme',
                         copy_images=True,
                         progress_callback=report,
                     )
-                    if not ok:
-                        raise RuntimeError("LabelMe export failed")
                 step += 1
                 return {
                     'output_dir': str(output_dir),
@@ -186,7 +182,7 @@ class ExportMixin:
                         progress_callback(overall, message)
 
                 if options.get('want_yolo'):
-                    ok = service.export_yolo(
+                    service.export_yolo(
                         staging / 'yolo',
                         use_split=options.get('use_split', True),
                         split_distribution=options.get('split_distribution'),
@@ -197,17 +193,13 @@ class ExportMixin:
                         progress_callback=report,
                         output_root_override=remote_path,
                     )
-                    if not ok:
-                        raise RuntimeError("YOLO export failed")
                 step = 1
                 if options.get('want_labelme'):
-                    ok = service.export_labelme(
+                    service.export_labelme(
                         staging / 'labelme',
                         copy_images=True,
                         progress_callback=report,
                     )
-                    if not ok:
-                        raise RuntimeError("LabelMe export failed")
                 step = 2
 
                 uploaded = 0

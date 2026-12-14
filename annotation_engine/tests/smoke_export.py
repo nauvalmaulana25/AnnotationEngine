@@ -320,6 +320,99 @@ if local_request:
           request["output_dir"])
 local_dialog.close()
 
+# ----------------------------------------------- annotations are batch-loaded
+# Item 2: the service must fetch every annotation in one query, not one per
+# image (and not twice — once for categories, once for the export loop).
+import annotation_engine.services.export_service as es_mod
+
+_orig_batch = es_mod.get_project_annotations
+_batch_calls = []
+
+
+def _counting_batch(project_id):
+    _batch_calls.append(project_id)
+    return _orig_batch(project_id)
+
+
+es_mod.get_project_annotations = _counting_batch
+try:
+    svc_batch = ExportService(pid2)
+    svc_batch.export_yolo(TMP / "out_batch", use_split=False)
+finally:
+    es_mod.get_project_annotations = _orig_batch
+
+check("annotations are loaded once per service", len(_batch_calls) == 1,
+      _batch_calls)
+check("service exposes a batch annotation map",
+      isinstance(svc_batch.annotations, dict), type(svc_batch.annotations))
+
+# -------------------------------------- corrupt annotation does not abort export
+# get_project_annotations skips a bad JSON row; export must still finish and
+# write the annotations that are valid.
+pid5 = dbm.create_project("Corrupt", TMP / "projects")
+base5 = Path(dbm.get_project(pid5)["base_path"])
+(base5 / "images").mkdir(parents=True, exist_ok=True)
+for name in ("good.png", "bad.png"):
+    pm = QPixmap(10, 10)
+    pm.fill(QColor("white"))
+    pm.save(str(base5 / "images" / name))
+good_id = dbm.add_image(pid5, "good.png", "images/good.png", 10, 10, 0, None)
+bad_id = dbm.add_image(pid5, "bad.png", "images/bad.png", 10, 10, 0, None)
+dbm.save_annotation(good_id, {
+    "version": "5.4.1", "flags": {}, "imagePath": "../images/good.png",
+    "imageData": None, "imageHeight": 10, "imageWidth": 10,
+    "shapes": [{"label": "box", "shape_type": "rectangle",
+                "points": [[1, 1], [9, 9]], "flags": {}, "group_id": None,
+                "description": "", "mask": None}],
+})
+dbm.get_database().execute(
+    "INSERT INTO annotations (image_id, data) VALUES (?, ?)",
+    (bad_id, "{ this is not json"),
+)
+
+svc5 = ExportService(pid5)
+out_corrupt = TMP / "out_corrupt"
+try:
+    ok_corrupt = svc5.export_yolo(out_corrupt, use_split=False)
+    corrupt_error = None
+except Exception as exc:  # noqa: BLE001 - the test wants the message
+    ok_corrupt = False
+    corrupt_error = str(exc)
+
+check("corrupt annotation does not abort the export", ok_corrupt, corrupt_error)
+check("valid image still exported beside a corrupt one",
+      (out_corrupt / "labels" / "good.txt").exists(), out_corrupt)
+
+# ------------------------------------------------- export failure is surfaced
+# Item 3: a failure must raise with the real cause (and the image name when it
+# happens mid-loop), not the old bare "export failed".
+bad_out = TMP / "not_a_dir"
+bad_out.write_text("x")  # parent is a file → mkdir fails
+svc_fail = ExportService(pid2)
+try:
+    svc_fail.export_yolo(bad_out / "yolo", use_split=False)
+    fail_reason = None
+except Exception as exc:  # noqa: BLE001 - the test wants the message
+    fail_reason = str(exc)
+check("export failure surfaces the real cause",
+      fail_reason is not None and "export failed" not in fail_reason.lower(),
+      fail_reason)
+
+# A mid-loop failure names the offending image.
+pid6 = dbm.create_project("BadImage", TMP / "projects")
+base6 = Path(dbm.get_project(pid6)["base_path"])
+(base6 / "images").mkdir(parents=True, exist_ok=True)
+(base6 / "images" / "bad.png").mkdir()  # a directory where a file is expected
+dbm.add_image(pid6, "bad.png", "images/bad.png", 10, 10, 0, None)
+svc6 = ExportService(pid6)
+try:
+    svc6.export_yolo(TMP / "out_badimg", use_split=False)
+    image_reason = None
+except Exception as exc:  # noqa: BLE001 - the test wants the message
+    image_reason = str(exc)
+check("per-image export failure names the image",
+      image_reason is not None and "bad.png" in image_reason, image_reason)
+
 print()
 if failures:
     print(f"FINAL_EXPORT_FAILED: {failures}")

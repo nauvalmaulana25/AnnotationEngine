@@ -24,6 +24,7 @@ from annotation_engine.ui.main_window import MainWindow
 from annotation_engine.ui.welcome_window import WelcomeWindow
 from annotation_engine.core.database import get_database
 from annotation_engine.utils.encryption import EncryptionManager
+from annotation_engine.utils.crashlog import install_all as install_crash_logging
 
 
 def setup_logging():
@@ -77,6 +78,9 @@ def main() -> int:
     """Main entry point."""
     setup_logging()
     logger = logging.getLogger(__name__)
+    # Capture exceptions that escape Qt slots and worker threads while the event
+    # loop runs; without this they only reach stderr and never the log file.
+    install_crash_logging(logger)
     logger.info(f"Starting {APP_NAME} v{APP_VERSION}")
     
     try:

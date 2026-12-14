@@ -11,7 +11,7 @@ from typing import List, Dict, Any, Optional
 from collections import defaultdict
 
 from annotation_engine.core.database import (
-    get_database, get_project, get_project_images, get_annotation
+    get_database, get_project, get_project_images, get_project_annotations
 )
 from annotation_engine.core.image_store import is_db_image, resolve_image_path
 from annotation_engine.config import EXPORT_FORMATS
@@ -32,6 +32,11 @@ class ExportService:
         self.base_path = Path(self.project['base_path'])
         self.images = get_project_images(project_id)
         self.image_map = {img['id']: img for img in self.images}
+        # One query for the whole project: the category mapper and both export
+        # loops read from this map instead of re-opening a connection per image.
+        # The batch loader also skips a corrupt annotation row, where the old
+        # per-image get_annotation() would have aborted the entire export.
+        self.annotations = get_project_annotations(project_id)
         # Optional callback(image) -> local path, used for SSH projects whose
         # images are only cached on demand.
         self.image_resolver = image_resolver
@@ -61,11 +66,9 @@ class ExportService:
         cat_id = 0
         
         for image in self.images:
-            annotation = get_annotation(image['id'])
-            if not annotation:
-                continue
-            
-            for shape in annotation['data'].get('shapes', []):
+            shapes = self.annotations.get(image['id'], [])
+
+            for shape in shapes:
                 label = shape.get('label', 'unknown')
                 shape_type = shape.get('shape_type', 'polygon')
                 
@@ -167,6 +170,7 @@ class ExportService:
         keep it. A zero test weight means no test split is produced.
         """
         try:
+            current = None
             output_dir = Path(output_dir)
             output_dir.mkdir(parents=True, exist_ok=True)
             
@@ -210,6 +214,7 @@ class ExportService:
             # Process images
             total = len(self.images)
             for i, image in enumerate(self.images):
+                current = image
                 if progress_callback:
                     progress_callback(
                         int((i / total) * 100),
@@ -236,9 +241,9 @@ class ExportService:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
                 
-                # Get annotation
-                annotation = get_annotation(image['id'])
-                if not annotation:
+                # Annotations were loaded once in __init__.
+                shapes = self.annotations.get(image['id'], [])
+                if not shapes:
                     # Create empty label file
                     label_file = lbl_dst_dir / f"{Path(image['filename']).stem}.txt"
                     label_file.touch()
@@ -249,7 +254,7 @@ class ExportService:
                 img_width = image['width'] or 1
                 img_height = image['height'] or 1
                 
-                for shape in annotation['data'].get('shapes', []):
+                for shape in shapes:
                     label = shape.get('label', 'unknown')
                     shape_type = shape.get('shape_type', 'polygon')
                     points = shape.get('points', [])
@@ -319,8 +324,12 @@ class ExportService:
             return True
             
         except Exception as e:
-            logger.error("YOLO export error: %s", e)
-            return False
+            logger.exception("YOLO export error")
+            if current is not None:
+                raise RuntimeError(
+                    f"Failed to export {current['filename']}: {e}"
+                ) from e
+            raise
     
     def export_labelme(
         self,
@@ -340,6 +349,7 @@ class ExportService:
         other non-rectangle kinds survive the round trip.
         """
         try:
+            current = None
             output_dir = Path(output_dir)
             labels_dir = output_dir / 'labels'
             images_dir = output_dir / 'images'
@@ -349,6 +359,7 @@ class ExportService:
 
             total = len(self.images)
             for i, image in enumerate(self.images):
+                current = image
                 if progress_callback:
                     progress_callback(
                         int((i / total) * 100),
@@ -363,8 +374,7 @@ class ExportService:
                     else:
                         self.skipped_images += 1
 
-                annotation = get_annotation(image['id'])
-                shapes = annotation['data'].get('shapes', []) if annotation else []
+                shapes = self.annotations.get(image['id'], [])
 
                 relative = (image.get('relative_path') or image['filename']).replace('\\', '/')
                 payload = build_labelme_payload(
@@ -384,8 +394,12 @@ class ExportService:
             return True
 
         except Exception as e:
-            logger.error("LabelMe export error: %s", e)
-            return False
+            logger.exception("LabelMe export error")
+            if current is not None:
+                raise RuntimeError(
+                    f"Failed to export {current['filename']}: {e}"
+                ) from e
+            raise
 
     def export_both(
         self,
@@ -412,7 +426,7 @@ class ExportService:
                 if progress_callback:
                     progress_callback(p // 2, f"YOLO: {msg}")
             
-            yolo_success = self.export_yolo(
+            self.export_yolo(
                 yolo_dir, use_split=use_split, include_bboxes=include_bboxes,
                 include_obb=include_obb, include_polygons=include_polygons,
                 include_keypoints=include_keypoints, progress_callback=yolo_progress,
@@ -425,15 +439,15 @@ class ExportService:
                 if progress_callback:
                     progress_callback(50 + p // 2, f"LabelMe: {msg}")
             
-            labelme_success = self.export_labelme(
+            self.export_labelme(
                 labelme_dir, copy_images=True, progress_callback=labelme_progress
             )
             
             if progress_callback:
                 progress_callback(100, "Export complete")
             
-            return yolo_success and labelme_success
+            return True
             
-        except Exception as e:
-            logger.error("Export both error: %s", e)
-            return False
+        except Exception:
+            logger.exception("Export both error")
+            raise
