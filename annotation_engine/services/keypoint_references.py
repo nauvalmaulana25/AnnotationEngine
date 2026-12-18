@@ -37,7 +37,9 @@ they were drawn before grouping existed.
 """
 import math
 import os
+import posixpath
 import re
+import threading
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import cv2
@@ -459,7 +461,9 @@ def materialise_reference(reference: Optional[dict]) -> Optional[dict]:
 
     Database-backed images are written to the scratch cache here, on the
     worker thread that is about to read them, rather than while the picker is
-    being populated.
+    being populated. Remote (SSH) images are fetched on demand with a
+    dedicated connection, so a reference that was never scrolled into view
+    still resolves.
     """
     if not reference:
         return reference
@@ -468,12 +472,60 @@ def materialise_reference(reference: Optional[dict]) -> Optional[dict]:
         return reference
     project = get_project(image.get("project_id"))
     path = resolve_image_path(image, project)
+    if not path or not os.path.exists(path):
+        path = _fetch_remote_reference(image, project)
     if not path:
         return reference
     reference["image_path"] = path
     for obj in reference.get("objects") or []:
         obj["image_path"] = path
     return reference
+
+
+def _fetch_remote_reference(image: dict, project: Optional[dict]) -> Optional[str]:
+    """Fetch a remote reference image with a one-shot SSH connection."""
+    if not project or not project.get('remote_host'):
+        return None
+    local_path = os.path.join(project['base_path'], image['relative_path'])
+    if os.path.exists(local_path):
+        return local_path
+    try:
+        from annotation_engine.services.ssh_client import (
+            SSHClient, decode_secret,
+        )
+
+        password, key_file = decode_secret(project.get('remote_secret') or '')
+        client = SSHClient(
+            project['remote_host'],
+            project.get('remote_port') or 22,
+            project.get('remote_user') or '',
+            password,
+            key_file,
+        )
+        try:
+            client.connect()
+            remote_path = posixpath.join(
+                (project.get('remote_dir') or '').replace('\\', '/'),
+                image['relative_path'].replace('\\', '/'),
+            )
+            staging = local_path + f".fetch.{threading.get_ident()}"
+            try:
+                if not client.fetch(remote_path, staging):
+                    return None
+                os.replace(staging, local_path)
+            finally:
+                try:
+                    os.unlink(staging)
+                except OSError:
+                    pass
+        finally:
+            client.close()
+    except Exception as exc:
+        logger.warning(
+            "Could not fetch reference image %s: %s", image.get('id'), exc
+        )
+        return None
+    return local_path
 
 
 def list_reference_candidates(

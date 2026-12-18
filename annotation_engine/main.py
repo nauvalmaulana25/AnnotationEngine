@@ -24,7 +24,9 @@ from annotation_engine.ui.main_window import MainWindow
 from annotation_engine.ui.welcome_window import WelcomeWindow
 from annotation_engine.core.database import get_database
 from annotation_engine.utils.encryption import EncryptionManager
-from annotation_engine.utils.crashlog import install_all as install_crash_logging
+from annotation_engine.utils.crashlog import (
+    install_all as install_crash_logging, install_crash_dialog,
+)
 
 
 def setup_logging():
@@ -85,6 +87,9 @@ def main() -> int:
     
     try:
         app = setup_application()
+        # The dialog needs a QApplication so its reporter lives on the GUI
+        # thread; the log-only hooks above work without it.
+        install_crash_dialog(logger)
         
         # Initialize database
         db = get_database()

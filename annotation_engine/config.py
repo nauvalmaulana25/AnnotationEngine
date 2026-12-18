@@ -83,7 +83,6 @@ DINOV2_MODEL_NAME = "facebook/dinov2-small"
 
 # Default settings
 DEFAULT_SETTINGS = {
-    'hf_api_key': '',
     'hf_api_key_encrypted': '',
     'recent_projects': [],
     'window_geometry': None,

@@ -1,7 +1,6 @@
 """Exporting a project to a training format."""
 
 import logging
-import os
 import tempfile
 from pathlib import Path
 from PySide6.QtWidgets import QMessageBox
@@ -10,6 +9,41 @@ from annotation_engine.ui.dialogs.export_dialog import ExportDialog
 from annotation_engine.services.export_service import ExportService
 
 logger = logging.getLogger(__name__)
+
+
+def _formatIssues(skipped: list, failed: list, limit: int = 5) -> str:
+    """Summarise skipped/failed images for the export result dialog."""
+    sections = []
+    for label, records in (
+        ("could not be read and were skipped", skipped or []),
+        ("failed to export", failed or []),
+    ):
+        if not records:
+            continue
+        lines = [f"{len(records)} image(s) {label}:"]
+        for record in records[:limit]:
+            lines.append(f"  {record['filename']} — {record['reason']}")
+        remaining = len(records) - limit
+        if remaining > 0:
+            lines.append(f"  … and {remaining} more")
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections)
+
+
+def _formatIssueDetails(skipped: list, failed: list) -> str:
+    """Full, uncapped skip/failure list for the dialog's "Show Details" pane."""
+    lines = []
+    for label, records in (
+        ("Skipped", skipped or []),
+        ("Failed", failed or []),
+    ):
+        if not records:
+            continue
+        lines.append(f"{label} ({len(records)}):")
+        for record in records:
+            lines.append(f"  {record['filename']} — {record['reason']}")
+        lines.append("")
+    return "\n".join(lines).rstrip()
 
 
 class ExportMixin:
@@ -38,39 +72,11 @@ class ExportMixin:
     def _exportImageResolver(self, project_id: int):
         """Return a thread-safe image resolver for background exports.
 
-        Runs on a worker thread, so it must not touch the prefetcher (which
-        owns a QThread) or the main-thread SSH client. It keeps one dedicated
-        connection and caches files into the project's local cache dir.
+        Delegates to the shared remote resolver: it runs on a worker thread,
+        so it keeps its own SSH connection and caches images into the
+        project's local cache dir.
         """
-        project = get_project(project_id)
-        if not project or not project.get('remote_host'):
-            return self.ensure_local_image
-
-        holder = {'client': None}
-
-        def resolve(image: dict):
-            local_path = os.path.join(project['base_path'], image['relative_path'])
-            if os.path.exists(local_path):
-                return local_path
-            try:
-                if holder['client'] is None:
-                    holder['client'] = self._newSshClient(project_id)
-                client = holder['client']
-                if client is None:
-                    return None
-                remote_path = self._remotePathFor(image, project)
-                if client.fetch(remote_path, local_path):
-                    self._backfillFromFile(image, local_path)
-                    return local_path
-            except Exception as exc:
-                logger.warning("Export fetch failed for %s: %s", image['id'], exc)
-                holder['client'] = None
-            return None
-
-        resolve.close = lambda: (
-            holder['client'].close() if holder['client'] is not None else None
-        )
-        return resolve
+        return self._remoteImageResolver(project_id)
 
     def _exportLocally(self, options: dict, dialog: ExportDialog):
         """Export to a local folder on a worker thread.
@@ -127,7 +133,10 @@ class ExportMixin:
                 step += 1
                 return {
                     'output_dir': str(output_dir),
-                    'skipped': service.skipped_images,
+                    'skipped': service.skipped,
+                    'skipped_count': service.skipped_images,
+                    'failed': service.failed,
+                    'failed_count': service.failed_images,
                 }
             finally:
                 close = getattr(resolver, 'close', None)
@@ -136,12 +145,17 @@ class ExportMixin:
 
         def on_done(result: dict):
             message = f"Export finished:\n{result['output_dir']}"
-            if result.get('skipped'):
-                message += (
-                    f"\n\n{result['skipped']} image(s) could not be read and "
-                    "were skipped."
-                )
-            dialog.finishExport(True, message, result['output_dir'])
+            issues = _formatIssues(
+                result.get('skipped'), result.get('failed')
+            )
+            if issues:
+                message += f"\n\n{issues}"
+            details = _formatIssueDetails(
+                result.get('skipped'), result.get('failed')
+            )
+            dialog.finishExport(
+                True, message, result['output_dir'], details=details
+            )
             self.status_bar.showMessage(
                 f"Export finished: {result['output_dir']}", 5000
             )
@@ -214,7 +228,10 @@ class ExportMixin:
                     client.close()
                 return {
                     'uploaded': uploaded,
-                    'skipped': service.skipped_images,
+                    'skipped': service.skipped,
+                    'skipped_count': service.skipped_images,
+                    'failed': service.failed,
+                    'failed_count': service.failed_images,
                     'remote_path': remote_path,
                 }
             finally:
@@ -227,9 +244,17 @@ class ExportMixin:
 
         def on_done(result: dict):
             message = f"Uploaded {result['uploaded']} file(s) to:\n{result['remote_path']}"
-            if result.get('skipped'):
-                message += f"\n\n{result['skipped']} image(s) could not be fetched and were skipped."
-            dialog.finishServerExport(True, message, result['remote_path'])
+            issues = _formatIssues(
+                result.get('skipped'), result.get('failed')
+            )
+            if issues:
+                message += f"\n\n{issues}"
+            details = _formatIssueDetails(
+                result.get('skipped'), result.get('failed')
+            )
+            dialog.finishServerExport(
+                True, message, result['remote_path'], details=details
+            )
             self.status_bar.showMessage(
                 f"Export uploaded to {result['remote_path']}", 5000
             )

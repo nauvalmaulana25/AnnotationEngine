@@ -76,6 +76,10 @@ class SidebarWidget(QWidget):
             image_ids, field, value
         )
 
+    def updateImageMetadata(self, rows):
+        """Refresh grid image rows in place (dimensions, annotated flag)."""
+        return self.image_grid.updateImageMetadata(rows)
+
     def onThumbnailDecoded(self, image_id: int, pixmap):
         """Store a background-decoded thumbnail and repaint its row."""
         self.image_grid.onThumbnailDecoded(image_id, pixmap)

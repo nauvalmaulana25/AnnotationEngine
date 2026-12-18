@@ -92,10 +92,36 @@ CREATE TABLE IF NOT EXISTS image_blobs (
     data BLOB NOT NULL
 );
 
+-- Auto-annotate per-engine progress. "Done" records which images an engine has
+-- already annotated (drives the "Unannotated images" scope and skip-on-resume);
+-- "runs" records the state of a multi-image run so an interrupted job can be
+-- resumed from where it stopped.
+CREATE TABLE IF NOT EXISTS engine_done (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    engine TEXT NOT NULL,
+    image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (project_id, engine, image_id)
+);
+
+CREATE TABLE IF NOT EXISTS engine_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    engine TEXT NOT NULL,
+    config TEXT NOT NULL,   -- JSON: prompts, threshold, low_spec, device, scope_kind
+    image_order TEXT NOT NULL,  -- JSON: ordered list of image ids
+    total_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'running',  -- 'running' | 'completed' | 'cancelled'
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_images_project ON images(project_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_project ON jobs(project_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS idx_engine_done_project ON engine_done(project_id, engine);
+CREATE INDEX IF NOT EXISTS idx_engine_runs_project ON engine_runs(project_id, engine, status);
 """
 
 class Database:
@@ -346,6 +372,8 @@ def clean_database() -> bool:
     
     with db.get_connection() as conn:
         # Delete all data from tables
+        conn.execute("DELETE FROM engine_done")
+        conn.execute("DELETE FROM engine_runs")
         conn.execute("DELETE FROM image_blobs")
         conn.execute("DELETE FROM annotations")
         conn.execute("DELETE FROM project_labels")
@@ -354,7 +382,7 @@ def clean_database() -> bool:
         conn.execute("DELETE FROM projects")
         
         # Reset AUTOINCREMENT counters
-        conn.execute("DELETE FROM sqlite_sequence WHERE name IN ('projects', 'images', 'annotations', 'jobs')")
+        conn.execute("DELETE FROM sqlite_sequence WHERE name IN ('projects', 'images', 'annotations', 'jobs', 'engine_runs')")
         
         conn.commit()
     
@@ -590,6 +618,48 @@ def delete_annotation(image_id: int) -> bool:
     return cursor.rowcount > 0
 
 
+def _annotation_has_shapes(data) -> bool:
+    """Whether a stored LabelMe document contains at least one shape."""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (TypeError, json.JSONDecodeError):
+            return False
+    if not isinstance(data, dict):
+        return False
+    shapes = data.get('shapes')
+    return isinstance(shapes, list) and any(
+        isinstance(shape, dict) for shape in shapes
+    )
+
+def annotated_image_ids(project_id: int) -> set:
+    """Return ids of project images whose saved annotation has shapes.
+
+    An annotation row with an empty ``shapes`` list still counts as
+    unannotated: the image has no visible labels.
+    """
+    db = get_database()
+    rows = db.fetch_all(
+        """SELECT a.image_id, a.data FROM annotations a
+           JOIN images i ON i.id = a.image_id
+           WHERE i.project_id = ?""",
+        (project_id,)
+    )
+    return {
+        int(row['image_id'])
+        for row in rows
+        if _annotation_has_shapes(row['data'])
+    }
+
+def unannotated_image_ids(project_id: int) -> List[int]:
+    """Return project image ids that have no saved shapes, in grid order."""
+    annotated = annotated_image_ids(project_id)
+    return [
+        int(image['id'])
+        for image in get_project_images(project_id)
+        if int(image['id']) not in annotated
+    ]
+
 def get_project_annotations(project_id: int) -> Dict[int, List[Dict]]:
     """Return every saved shape, keyed by image id, for a project.
 
@@ -610,7 +680,12 @@ def get_project_annotations(project_id: int) -> Dict[int, List[Dict]]:
             data = json.loads(row['data'])
         except (TypeError, json.JSONDecodeError):
             continue
-        result[int(row['image_id'])] = list(data.get('shapes') or [])
+        if not isinstance(data, dict):
+            continue
+        shapes = data.get('shapes')
+        result[int(row['image_id'])] = (
+            list(shapes) if isinstance(shapes, list) else []
+        )
     return result
 
 # Project label metadata
@@ -854,6 +929,96 @@ def set_last_image_id(project_id: int, image_id: Optional[int]) -> None:
     if not project_id or image_id is None:
         return
     set_setting(f"last_image:{project_id}", int(image_id))
+
+# Engine progress (auto-annotate resume / "unannotated" scope)
+def engine_done_ids(project_id: int, engine: str) -> set:
+    """Return the set of image ids an engine has already annotated."""
+    db = get_database()
+    rows = db.fetch_all(
+        "SELECT image_id FROM engine_done WHERE project_id = ? AND engine = ?",
+        (project_id, engine),
+    )
+    return {int(row['image_id']) for row in rows}
+
+
+def upsert_engine_done(project_id: int, engine: str, image_id: int) -> None:
+    """Mark an image as annotated by an engine (idempotent)."""
+    db = get_database()
+    db.execute(
+        "INSERT OR IGNORE INTO engine_done (project_id, engine, image_id) "
+        "VALUES (?, ?, ?)",
+        (project_id, engine, int(image_id)),
+    )
+
+
+def delete_engine_done(project_id: int, engine: str, image_id: int) -> None:
+    """Remove an image from an engine's done set."""
+    db = get_database()
+    db.execute(
+        "DELETE FROM engine_done WHERE project_id = ? AND engine = ? AND image_id = ?",
+        (project_id, engine, int(image_id)),
+    )
+
+
+def clear_engine_done(project_id: int, engine: str) -> None:
+    """Clear every done record for an engine in a project."""
+    db = get_database()
+    db.execute(
+        "DELETE FROM engine_done WHERE project_id = ? AND engine = ?",
+        (project_id, engine),
+    )
+
+
+def create_engine_run(project_id: int, engine: str, config: dict,
+                      image_order: list) -> int:
+    """Record a new run, cancelling any stale running run for the engine."""
+    db = get_database()
+    db.execute(
+        "UPDATE engine_runs SET status = 'cancelled' "
+        "WHERE project_id = ? AND engine = ? AND status = 'running'",
+        (project_id, engine),
+    )
+    cursor = db.execute(
+        "INSERT INTO engine_runs (project_id, engine, config, image_order, "
+        "total_count, status) VALUES (?, ?, ?, ?, ?, 'running')",
+        (project_id, engine, json.dumps(config), json.dumps(list(image_order)),
+         len(image_order)),
+    )
+    return cursor.lastrowid
+
+
+def get_resumable_engine_run(project_id: int, engine: str) -> Optional[Dict]:
+    """Return the latest unfinished run for an engine, or ``None``.
+
+    ``config`` and ``image_order`` are decoded back from JSON.
+    """
+    db = get_database()
+    row = db.fetch_one(
+        "SELECT * FROM engine_runs "
+        "WHERE project_id = ? AND engine = ? AND status = 'running' "
+        "ORDER BY id DESC LIMIT 1",
+        (project_id, engine),
+    )
+    if not row:
+        return None
+    data = dict(row)
+    data['config'] = json.loads(data['config'])
+    data['image_order'] = json.loads(data['image_order'])
+    return data
+
+
+def update_engine_run(run_id: int, status: str) -> None:
+    """Update a run's status."""
+    db = get_database()
+    db.execute(
+        "UPDATE engine_runs SET status = ? WHERE id = ?",
+        (status, int(run_id)),
+    )
+
+
+def complete_engine_run(run_id: int) -> None:
+    """Mark a run completed."""
+    update_engine_run(run_id, 'completed')
 
 # Recent projects
 def _existing_project_ids() -> set:

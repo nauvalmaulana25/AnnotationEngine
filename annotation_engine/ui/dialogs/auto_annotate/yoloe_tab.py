@@ -229,6 +229,32 @@ class YoloeTabMixin:
         path = self._currentYoloeModelPath()
         name = Path(path).name if path else ""
 
+        if self._isRemoteMode():
+            visual = self.yoloe_prompt_mode.currentData() == "visual"
+            if not name:
+                self.yoloe_model_status.setText(
+                    "No YOLO-E model selected"
+                )
+                set_role(self.yoloe_model_status, "warning")
+            elif visual:
+                self.yoloe_model_status.setText(
+                    "Remote GPU supports text prompts only (Phase 1)"
+                )
+                set_role(self.yoloe_model_status, "warning")
+            else:
+                self.yoloe_model_status.setText(
+                    f"Remote worker model: {name}"
+                )
+                set_role(self.yoloe_model_status, "success")
+            self.yoloe_download_model_btn.setVisible(False)
+            self.yoloe_encoder_status.setText(
+                "Provided by the remote worker"
+            )
+            set_role(self.yoloe_encoder_status, "muted")
+            self.yoloe_download_encoder_btn.setVisible(False)
+            self._updateYoloeRunState()
+            return
+
         if not path:
             self._yoloe_model_present = False
             self.yoloe_model_status.setText("No YOLO-E checkpoint selected")
@@ -326,7 +352,15 @@ class YoloeTabMixin:
 
     def _updateYoloeRunState(self, *args):
         visual = self.yoloe_prompt_mode.currentData() == "visual"
-        if visual:
+        if self._isRemoteMode():
+            if visual:
+                ready = False
+            else:
+                ready = (
+                    bool(self._currentYoloeModelPath())
+                    and bool(self._yoloePrompts())
+                )
+        elif visual:
             ready = (
                 getattr(self, "_yoloe_model_present", False)
                 and getattr(self, "_yoloe_reference_ready", False)
@@ -349,18 +383,35 @@ class YoloeTabMixin:
                 "Enter at least one prompt (comma-separated).",
             )
             return
-        if not self._yoloe_model_present:
-            QMessageBox.information(
-                self, "YOLO-E",
-                "Download the YOLO-E checkpoint first.",
-            )
-            return
-        if not visual and not self._yoloe_encoder_present:
-            QMessageBox.information(
-                self, "YOLO-E",
-                "Download the YOLO-E text encoder first.",
-            )
-            return
+        if self._isRemoteMode():
+            if visual:
+                QMessageBox.warning(
+                    self, "YOLO-E",
+                    "Remote GPU supports YOLO-E text prompts only in "
+                    "Phase 1; use text prompts or a local device.",
+                )
+                return
+            if self._warnRemoteUrlMissing("YOLO-E"):
+                return
+            if not self._currentYoloeModelPath():
+                QMessageBox.information(
+                    self, "YOLO-E",
+                    "Pick a YOLO-E checkpoint first.",
+                )
+                return
+        else:
+            if not self._yoloe_model_present:
+                QMessageBox.information(
+                    self, "YOLO-E",
+                    "Download the YOLO-E checkpoint first.",
+                )
+                return
+            if not visual and not self._yoloe_encoder_present:
+                QMessageBox.information(
+                    self, "YOLO-E",
+                    "Download the YOLO-E text encoder first.",
+                )
+                return
 
         reference_image_ids: List[int] = []
         if visual:
@@ -446,6 +497,8 @@ class YoloeTabMixin:
         ):
             widget.setVisible(visual)
         self._updateYoloeRunState()
+        if self._isRemoteMode():
+            self.refreshYoloeStatus()
 
     def _updateYoloeReferenceStatus(self, *args):
         checked = self.yoloe_reference_list.checkedCandidates()

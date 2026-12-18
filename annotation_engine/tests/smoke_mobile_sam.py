@@ -75,6 +75,41 @@ check("ultralytics device is a name for cpu",
       not isinstance(dev.ultralytics_device("cpu"), int),
       dev.ultralytics_device("cpu"))
 
+# Remote GPU is an explicit, non-local preference.
+check("remote GPU is offered",
+      any(o.id == dev.DEVICE_REMOTE for o in options),
+      [o.id for o in options])
+check("remote option is marked as an accelerator",
+      next(o.is_accelerator for o in options if o.id == dev.DEVICE_REMOTE),
+      [o.label for o in options if o.id == dev.DEVICE_REMOTE])
+check("is_remote_device recognizes remote",
+      dev.is_remote_device("remote")
+      and dev.is_remote_device(" REMOTE ")
+      and not dev.is_remote_device("auto")
+      and not dev.is_remote_device("cpu"))
+check("remote resolves to remote, not a local device",
+      dev.resolve_device(dev.DEVICE_REMOTE) == dev.DEVICE_REMOTE,
+      dev.resolve_device(dev.DEVICE_REMOTE))
+check("auto never resolves to remote",
+      dev.resolve_device(dev.DEVICE_AUTO) != dev.DEVICE_REMOTE,
+      dev.resolve_device(dev.DEVICE_AUTO))
+check("remote description names the remote worker",
+      "Remote" in dev.describe_device("remote"),
+      dev.describe_device("remote"))
+check("remote is reported as an accelerator",
+      dev.is_accelerator("remote"))
+for _label, _call in (
+    ("torch", lambda: dev.torch_device("remote")),
+    ("ultralytics", lambda: dev.ultralytics_device("remote")),
+):
+    try:
+        _call()
+    except ValueError:
+        _raised = True
+    else:
+        _raised = False
+    check(f"remote has no local {_label} device", _raised)
+
 # The device list is cached so the dialog does not pay the torch import twice.
 check("device list is cached after first use", dev.devices_ready())
 first = dev.list_devices()
@@ -126,11 +161,21 @@ class _OomModel:
         return [_Result()]
 
 
-_oom_service = MobileSAMService(device="cuda:0")
-_oom_service._model = _OomModel()
-_masks = _oom_service.segment_from_boxes(
-    np.zeros((64, 64, 3), np.uint8), [[4, 4, 32, 32]]
+import annotation_engine.services.mobile_sam as _ms_mod
+_real_ultralytics_device = _ms_mod.ultralytics_device
+# Simulate a CUDA device even on CPU-only machines so the OOM path is covered.
+_ms_mod.ultralytics_device = lambda pref="auto": (
+    0 if str(pref).startswith("cuda") else _real_ultralytics_device(pref)
 )
+try:
+    _oom_service = MobileSAMService(device="cuda:0")
+    _oom_service.device = "cuda:0"
+    _oom_service._model = _OomModel()
+    _masks = _oom_service.segment_from_boxes(
+        np.zeros((64, 64, 3), np.uint8), [[4, 4, 32, 32]]
+    )
+finally:
+    _ms_mod.ultralytics_device = _real_ultralytics_device
 check("oom retries on cpu", _oom_service._model.devices == [0, "cpu"],
       _oom_service._model.devices)
 check("oom fallback switches the device", _oom_service.device == "cpu",

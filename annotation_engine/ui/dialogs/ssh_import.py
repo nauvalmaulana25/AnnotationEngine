@@ -6,6 +6,7 @@ local "remote project" whose images are fetched on demand. The remote
 connection details are stored on the project row so later image fetches and
 "Sync to Server" reuse them.
 """
+import logging
 import time
 from pathlib import Path
 from typing import List, Tuple
@@ -13,7 +14,7 @@ from typing import List, Tuple
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QFormLayout, QGroupBox, QLabel, QLineEdit,
     QSpinBox, QPushButton, QFileDialog, QCheckBox, QHBoxLayout,
-    QMessageBox, QProgressBar, QApplication
+    QMessageBox, QProgressBar, QApplication, QComboBox, QMenu
 )
 from PySide6.QtCore import Qt
 
@@ -22,7 +23,21 @@ from annotation_engine.core.database import add_image, create_remote_project
 from annotation_engine.services.ssh_client import (
     SSHClient, SSHConnectionError, encode_secret,
 )
+from annotation_engine.services.ssh_credentials import (
+    clear_connections, delete_connection, find_connection,
+    save_connection, saved_connections,
+)
 from annotation_engine.ui.theme import set_role
+
+logger = logging.getLogger(__name__)
+
+
+def _history_label(connection: dict) -> str:
+    """One dropdown row: who connects to which server."""
+    return (
+        f"{connection.get('username') or ''}@"
+        f"{connection.get('host') or ''}:{int(connection.get('port') or 22)}"
+    )
 
 
 def _safe_name(name: str) -> str:
@@ -39,11 +54,13 @@ class SSHImportDialog(QDialog):
         super().__init__(parent)
         self.project_id = None
         self._images: List[Tuple[str, int]] = []
+        self._loading_credentials = False
 
         self.setWindowTitle("Connect via SSH")
         self.setModal(True)
         self.resize(560, 560)
         self.setupUI()
+        self._prefillSavedConnection()
 
     def setupUI(self):
         layout = QVBoxLayout(self)
@@ -52,9 +69,31 @@ class SSHImportDialog(QDialog):
         connection_group = QGroupBox("Connection")
         form = QFormLayout(connection_group)
 
-        self.host_edit = QLineEdit()
-        self.host_edit.setPlaceholderText("192.168.1.10 or hostname")
-        form.addRow("Host:", self.host_edit)
+        host_row = QHBoxLayout()
+        self.host_combo = QComboBox()
+        self.host_combo.setEditable(True)
+        self.host_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.host_combo.lineEdit().setPlaceholderText(
+            "192.168.1.10 or hostname"
+        )
+        self.host_combo.activated.connect(self._onHistoryActivated)
+        host_row.addWidget(self.host_combo, 1)
+
+        # History management lives in a small menu so the dropdown itself
+        # stays a plain list of servers.
+        self.forget_btn = QPushButton("Forget")
+        self.forget_menu = QMenu(self)
+        self.forget_current_action = self.forget_menu.addAction(
+            "Forget current server"
+        )
+        self.forget_current_action.triggered.connect(self._forgetCurrentServer)
+        self.clear_history_action = self.forget_menu.addAction(
+            "Clear saved servers"
+        )
+        self.clear_history_action.triggered.connect(self._clearHistory)
+        self.forget_btn.setMenu(self.forget_menu)
+        host_row.addWidget(self.forget_btn)
+        form.addRow("Host:", host_row)
 
         self.port_spin = QSpinBox()
         self.port_spin.setRange(1, 65535)
@@ -76,6 +115,13 @@ class SSHImportDialog(QDialog):
         key_row.addWidget(self.key_edit)
         key_row.addWidget(key_btn)
         form.addRow("Private key:", key_row)
+
+        # Fill in a previously used server as soon as the host (or username)
+        # is edited. Opening the dialog already prefills the latest one.
+        self.host_combo.lineEdit().editingFinished.connect(
+            self._autofillFromHost
+        )
+        self.user_edit.editingFinished.connect(self._autofillFromUser)
 
         layout.addWidget(connection_group)
 
@@ -132,9 +178,113 @@ class SSHImportDialog(QDialog):
         if path:
             self.key_edit.setText(path)
 
+    def _hostText(self) -> str:
+        return self.host_combo.currentText().strip()
+
+    def _refreshHistory(self):
+        """Rebuild the dropdown from the saved connections."""
+        current = self.host_combo.currentText()
+        self._loading_credentials = True
+        try:
+            self.host_combo.clear()
+            for connection in saved_connections():
+                self.host_combo.addItem(
+                    _history_label(connection), connection
+                )
+            self.host_combo.setEditText(current)
+        finally:
+            self._loading_credentials = False
+        self.forget_current_action.setEnabled(
+            find_connection(self._hostText()) is not None
+        )
+
+    def _onHistoryActivated(self, index: int):
+        connection = self.host_combo.itemData(index)
+        if isinstance(connection, dict):
+            self._applySavedConnection(connection)
+
+    def _forgetCurrentServer(self):
+        host = self._hostText()
+        if not host:
+            return
+        removed = delete_connection(
+            host, self.port_spin.value(), self.user_edit.text().strip()
+        )
+        self._refreshHistory()
+        if removed:
+            self.status_label.setText(
+                f"Forgot saved credentials for {host}."
+            )
+
+    def _clearHistory(self):
+        reply = QMessageBox.question(
+            self, "Clear saved servers",
+            "Remove all saved SSH connections from this computer?\n\n"
+            "Existing remote projects keep their own connection details.",
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        clear_connections()
+        self._refreshHistory()
+        self.status_label.setText("Saved SSH connections cleared.")
+
+    def _applySavedConnection(self, connection: dict):
+        """Copy a saved connection into the form without triggering lookups."""
+        self._loading_credentials = True
+        try:
+            self.host_combo.setEditText(connection.get("host") or "")
+            self.port_spin.setValue(int(connection.get("port") or 22))
+            self.user_edit.setText(connection.get("username") or "")
+            self.password_edit.setText(connection.get("password") or "")
+            self.key_edit.setText(connection.get("key_file") or "")
+        finally:
+            self._loading_credentials = False
+        self.forget_current_action.setEnabled(True)
+
+    def _prefillSavedConnection(self):
+        """Open with the most recently used connection already filled in."""
+        connections = saved_connections()
+        self._refreshHistory()
+        if connections:
+            self._applySavedConnection(connections[0])
+
+    def _autofillFromHost(self):
+        if self._loading_credentials:
+            return
+        connection = find_connection(self._hostText())
+        if connection is not None:
+            self._applySavedConnection(connection)
+
+    def _autofillFromUser(self):
+        if self._loading_credentials:
+            return
+        connection = find_connection(
+            self._hostText(), username=self.user_edit.text().strip()
+        )
+        if connection is not None:
+            self._applySavedConnection(connection)
+
+    def _rememberConnection(self):
+        """Persist credentials after a connection has actually succeeded."""
+        try:
+            save_connection(
+                self._hostText(),
+                self.port_spin.value(),
+                self.user_edit.text().strip(),
+                self.password_edit.text(),
+                self.key_edit.text().strip(),
+            )
+            self._refreshHistory()
+        except Exception:
+            # Losing a convenience must never turn a working connection into
+            # an error dialog.
+            logger.exception("Could not remember SSH connection")
+
     def _make_client(self) -> SSHClient:
         return SSHClient(
-            self.host_edit.text().strip(),
+            self._hostText(),
             self.port_spin.value(),
             self.user_edit.text().strip(),
             self.password_edit.text(),
@@ -145,7 +295,7 @@ class SSHImportDialog(QDialog):
         return self.dir_edit.text().strip()
 
     def _validate(self, require_name: bool) -> bool:
-        if not self.host_edit.text().strip():
+        if not self._hostText():
             QMessageBox.warning(self, "Missing", "Host is required.")
             return False
         if not self.user_edit.text().strip():
@@ -171,6 +321,7 @@ class SSHImportDialog(QDialog):
         client = self._make_client()
         try:
             client.connect()
+            self._rememberConnection()
             self._images = client.list_images(
                 self._remote_dir(), self.recursive_check.isChecked()
             )
@@ -194,6 +345,7 @@ class SSHImportDialog(QDialog):
         client = self._make_client()
         try:
             client.connect()
+            self._rememberConnection()
             self.status_label.setText("Listing images…")
             QApplication.processEvents()
             images = client.list_images(
@@ -211,7 +363,7 @@ class SSHImportDialog(QDialog):
             project_id = create_remote_project(
                 name=name,
                 cache_path=cache,
-                remote_host=self.host_edit.text().strip(),
+                remote_host=self._hostText(),
                 remote_port=self.port_spin.value(),
                 remote_user=self.user_edit.text().strip(),
                 remote_dir=self._remote_dir(),

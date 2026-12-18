@@ -213,6 +213,47 @@ ok = svc4.export_yolo(out_skip, use_split=True)
 check("unresolvable image does not fail the export", ok, ok)
 check("unresolvable image counted as skipped", svc4.skipped_images == 1,
       svc4.skipped_images)
+check("skipped images are recorded with a filename",
+      len(svc4.skipped) == 1 and svc4.skipped[0]["filename"] == "nope.png",
+      svc4.skipped)
+check("skipped records carry a reason",
+      bool(svc4.skipped) and bool(svc4.skipped[0].get("reason")),
+      svc4.skipped)
+
+# A resolver that raises is a skip, not a crash, and keeps the message.
+pid_err = dbm.create_remote_project(
+    "RemoteErr", TMP / "remote_err", "127.0.0.1", 22, "u", "/data_err"
+)
+dbm.add_image(pid_err, "x.png", "x.png", 10, 10, 0, "train")
+
+
+def _raising_resolver(image):
+    raise RuntimeError("ssh exploded")
+
+
+svc_err = ExportService(pid_err, image_resolver=_raising_resolver)
+ok_err = svc_err.export_yolo(TMP / "out_err", use_split=True)
+check("resolver exception does not abort the export", ok_err, ok_err)
+check("resolver exception is recorded as a skip",
+      len(svc_err.skipped) == 1
+      and "ssh exploded" in (svc_err.skipped[0].get("reason") or ""),
+      svc_err.skipped)
+
+# A database image whose blob is gone resolves to (None, reason).
+pid_db = dbm.create_project("DbMissing", TMP / "projects")
+db_image_id = dbm.add_image(
+    pid_db, "blobless.png", "images/blobless.png", 10, 10, 0, "train",
+    storage="db", data=b"\x89PNG\r\n\x1a\n",
+)
+dbm.get_database().execute(
+    "DELETE FROM image_blobs WHERE image_id = ?", (db_image_id,)
+)
+svc_db = ExportService(pid_db)
+db_image = dbm.get_project_images(pid_db)[0]
+db_src, db_reason = svc_db._resolveImageSource(db_image)
+check("db image without a blob resolves to None", db_src is None, db_src)
+check("db skip reason mentions the database",
+      "database" in (db_reason or "").lower(), db_reason)
 
 
 # ------------------------------------------------ server export dialog UI
@@ -275,8 +316,8 @@ finished = []
 
 
 class _FakeDialog:
-    def finishExport(self, ok, message, output_dir=""):
-        finished.append((ok, message, output_dir))
+    def finishExport(self, ok, message, output_dir="", details=""):
+        finished.append((ok, message, output_dir, details))
 
 
 harness = _LocalExportHarness(pid2)
@@ -299,6 +340,26 @@ check("local export writes labelme labels",
       (out_local / "labelme" / "labels").is_dir(), out_local)
 check("local export reports success with output dir",
       bool(finished) and finished[0][0] and finished[0][2] == str(out_local),
+      finished)
+
+# A skipped image is reported by name in the message and details pane.
+finished.clear()
+harness_skip = _LocalExportHarness(pid_err)
+out_local_skip = TMP / "out_local_skip"
+harness_skip._exportLocally(
+    {
+        'want_yolo': True, 'want_labelme': False, 'use_split': False,
+        'split_distribution': {'train': 1.0, 'val': 0.0, 'test': 0.0},
+        'include_bboxes': True, 'include_obb': True,
+        'include_polygons': True, 'include_keypoints': True,
+        'output_dir': str(out_local_skip),
+    },
+    _FakeDialog(),
+)
+check("local export reports skipped images in the message",
+      bool(finished) and "x.png" in finished[0][1], finished)
+check("local export puts the skip list in the details pane",
+      bool(finished) and len(finished[0]) > 3 and "x.png" in finished[0][3],
       finished)
 
 # The dialog emits a request instead of exporting inline.
@@ -398,20 +459,41 @@ check("export failure surfaces the real cause",
       fail_reason is not None and "export failed" not in fail_reason.lower(),
       fail_reason)
 
-# A mid-loop failure names the offending image.
+# A mid-loop failure is collected per image and the export keeps going.
 pid6 = dbm.create_project("BadImage", TMP / "projects")
 base6 = Path(dbm.get_project(pid6)["base_path"])
 (base6 / "images").mkdir(parents=True, exist_ok=True)
 (base6 / "images" / "bad.png").mkdir()  # a directory where a file is expected
 dbm.add_image(pid6, "bad.png", "images/bad.png", 10, 10, 0, None)
 svc6 = ExportService(pid6)
-try:
-    svc6.export_yolo(TMP / "out_badimg", use_split=False)
-    image_reason = None
-except Exception as exc:  # noqa: BLE001 - the test wants the message
-    image_reason = str(exc)
-check("per-image export failure names the image",
-      image_reason is not None and "bad.png" in image_reason, image_reason)
+ok6 = svc6.export_yolo(TMP / "out_badimg", use_split=False)
+check("bad image does not abort the export", ok6, ok6)
+check("bad image is recorded as failed", svc6.failed_images == 1, svc6.failed)
+if svc6.failed:
+    check("failed record names the image",
+          svc6.failed[0]["filename"] == "bad.png", svc6.failed)
+    check("failed record carries the real reason",
+          "errno" in (svc6.failed[0]["reason"] or "").lower()
+          or "directory" in (svc6.failed[0]["reason"] or "").lower(),
+          svc6.failed[0]["reason"])
+
+# A good image beside a bad one still exports; only the bad one is collected.
+pid7 = dbm.create_project("Mixed", TMP / "projects")
+base7 = Path(dbm.get_project(pid7)["base_path"])
+(base7 / "images").mkdir(parents=True, exist_ok=True)
+pm = QPixmap(10, 10)
+pm.fill(QColor("white"))
+pm.save(str(base7 / "images" / "good.png"))
+(base7 / "images" / "bad.png").mkdir()
+dbm.add_image(pid7, "good.png", "images/good.png", 10, 10, 0, None)
+dbm.add_image(pid7, "bad.png", "images/bad.png", 10, 10, 0, None)
+svc7 = ExportService(pid7)
+out_mixed = TMP / "out_mixed"
+ok7 = svc7.export_yolo(out_mixed, use_split=False)
+check("mixed export still succeeds", ok7, ok7)
+check("good image is exported beside a bad one",
+      (out_mixed / "labels" / "good.txt").exists(), out_mixed)
+check("only the bad image is collected", svc7.failed_images == 1, svc7.failed)
 
 print()
 if failures:

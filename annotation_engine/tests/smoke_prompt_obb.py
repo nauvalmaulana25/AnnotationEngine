@@ -232,15 +232,6 @@ check("payload carries a scope",
       payloads and payloads[0]["scope"] in ("current", "selected", "all"),
       payloads)
 
-original_mode = dialog.gdino_mode
-dialog.gdino_mode = "cloud"
-all_index = dialog.prompt_obb_scope.findData("all")
-dialog.prompt_obb_scope.setCurrentIndex(all_index)
-dialog._emitPromptObb()
-check("cloud mode forces the current image",
-      payloads[-1]["scope"] == "current", payloads[-1])
-dialog.gdino_mode = original_mode
-
 runs_before = len(payloads)
 downloads = []
 dialog.downloadMobileSAM.connect(lambda: downloads.append(1))
@@ -298,7 +289,6 @@ window = mw.MainWindow()
 window.current_project_id = pid
 window.loadImage(image_ids[0])
 app.processEvents()
-window._grounding_dino_mode = "local"
 window._syncGridAnnotations = lambda: None
 
 

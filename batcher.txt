@@ -1,0 +1,499 @@
+1. Codebase Mismatches & Hidden Edge Cases:
+Device registry
+- annotation_engine/services/device.py currently defines only auto and cpu; there is no DEVICE_REMOTE.
+- _build_device_list() does not expose a remote option.
+- resolve_device() silently falls back to local auto/CPU for unknown preferences. A remote value must be handled before the CUDA/MPS branches or an old/new saved setting can be converted incorrectly.
+- torch_device("remote") would currently attempt to construct torch.device("remote"); it must reject remote explicitly or remain unused for remote services.
+- ultralytics_device("remote") must also be guarded because Ultralytics cannot consume "remote" as a local device.
+- describe_device() currently resolves every device locally and would report "CPU" for remote. It needs a remote-specific description.
+- is_accelerator() currently delegates to the resolved device. Remote must return True without being treated as CUDA/MPS by local model services.
+- auto_device_id() should remain local-only. Remote must only be selected explicitly; auto should not unexpectedly send data over the network.
+Low-spec guards and worker execution
+The spec correctly identifies a real mismatch:
+- runGroundingDINO() unconditionally forces low-spec hardware to CPU at lines 2495–2498.
+- runYolo() does the same at lines 1115–1118.
+- loadYoloModel() also forces CPU at lines 987–990.
+- runGroundingDINO() always enters with inference_threads(low_spec) and always calls maybe_collect_memory().
+- runYolo() always enters with inference_threads(low_spec).
+- Grounding DINO retuning is already device-aware, but the remote path must never expose a local retune_threads() implementation accidentally.
+- Other workers—YOLO-E, Prompt OBB, MobileSAM, and keypoints—do not currently use a consistent remote/local execution boundary. The boundary should be established in the service factory and worker wrapper rather than adding scattered if remote branches.
+Recommended helper:
+def is_remote_device(preference: str) -> bool:
+    return (preference or "").strip().lower() == DEVICE_REMOTE
+Use it against the selected preference, before resolve_device(), because remote has no local concrete device string.
+Service factories
+All current factories instantiate local services:
+- mobileSamService() always returns MobileSAMService.
+- yoloService() always returns YOLOService.
+- yoloeService() always returns YOLOEService.
+- localGroundingDinoService() always returns LocalGroundingDINOService.
+- runPromptObb() directly combines the local Grounding DINO and MobileSAM factories.
+- dinov2Service() always returns the local DINOv2 service.
+The remote adapter design therefore needs a clear factory split:
+remote -> RemoteGroundingDINOService / RemoteMobileSAMService / ...
+local  -> existing local service
+Do not pass "remote" into local service constructors, Torch, ONNX Runtime, or Ultralytics.
+Remote configuration is not currently represented
+AutoAnnotateDialog.setupDeviceRow() only contains:
+- device selector,
+- device_detail,
+- QSettings persistence for the device preference.
+There is no:
+- server URL field,
+- token field,
+- show/hide token control,
+- connection test button,
+- remote configuration validation,
+- signal payload containing remote settings.
+The dialog is created once and each tab emits _payload(...), so remote fields should be owned by the shared device row and injected into every emitted payload.
+The spec says the token may be stored using EncryptionManager or project conventions. The actual project convention is stronger than plain QSettings:
+- HF credentials use encrypted database settings.
+- SSH credentials use encode_secret() / decode_secret() backed by EncryptionManager.
+The implementation should use a dedicated remote setting key and encryption helper. Avoid storing the bearer token as plaintext in a QSettings INI file.
+Device-change propagation
+_onDeviceChanged() currently only writes the selected device and updates device_detail. It does not refresh:
+- Grounding DINO performance controls,
+- MobileSAM readiness,
+- Prompt OBB status,
+- YOLO-E readiness,
+- tab run-button states.
+Remote mode therefore requires an explicit refresh method, for example:
+_onDeviceChanged()
+    save preference
+    update remote panel visibility
+    refresh remote/local readiness states
+    update tab notes and run-button states
+The initial setup order also matters: tabs are built before setupDeviceRow(), so tab readiness must be refreshed after the device row exists.
+Readiness-check mismatches
+The spec identifies several existing local checks that currently block remote use:
+- MobileSamTabMixin._emitMobileSAM() rejects the run if sam_model_present() is false.
+- PromptObbTabMixin._emitPromptObb() has the same local MobileSAM requirement.
+- PromptObbTabMixin.refreshPromptObbStatus() hardcodes "Grounding DINO: Local".
+- YoloeTabMixin._updateYoloeRunState() requires the local checkpoint and local text encoder in text mode.
+- YoloeTabMixin._emitRunYoloe() repeats both local readiness checks.
+- Grounding DINO exposes and persists a local performance preset. In remote mode it should be disabled or replaced with a remote note.
+- The YOLO tab has local checkpoint loading and local metadata assumptions. It is not included in Phase 1 by the spec, but the global device selector can make it appear selectable. The UI must either keep custom YOLO local-only or clearly defer remote support to Phase 2.
+The spec’s Phase 1 list includes RemoteYOLOEService, but not RemoteYOLOService. That distinction should be reflected in the UI: YOLO-E text mode can be remote in Phase 1; custom YOLO must remain local until Phase 2.
+Resume behavior
+Current Grounding DINO and YOLO resume records persist the selected device in engine_runs.config. That is compatible with storing "remote" instead of a URL, but there are hidden consequences:
+- runGroundingDINO() restores device from the saved config and does not currently restore remote URL/token.
+- The resume dialog emits _payload(...), so it can use the current dialog URL/token if the shared remote fields are populated.
+- The dialog currently has no way to populate a changed tunnel URL before resume.
+- If the remote URL changes after a Colab restart, resume should use the current QSettings URL, not a stale URL from engine_runs.
+- A resume attempt with no URL must fail before creating a worker.
+- The API token should never be written into engine_runs.config.
+- Resume records should ideally include a non-secret remote endpoint identifier or display label only if needed for user clarity; the URL itself should remain in QSettings per the current requirement.
+HTTP and data-handling edge cases
+httpx is already present in requirements.txt, but the client must define behavior for:
+- HTTPS URL normalization and trailing slashes.
+- Rejecting non-HTTP(S) schemes.
+- Redirects that could leak the bearer token to another host.
+- Authentication failures (401/403) versus transient errors.
+- 404 endpoint mismatch.
+- malformed JSON and missing response keys.
+- oversized images and compression failures.
+- server-reported image_size not matching the actual processed image.
+- response boxes/points outside image bounds.
+- cancellation while waiting in httpx.
+- timeout during model cold start.
+- retries that accidentally duplicate inference requests.
+Retries should be limited to connection/reset/timeouts before a response is received. Do not automatically retry a completed POST after an ambiguous network disconnect unless the API gains request IDs or idempotency keys.
+Coordinate transformation risks
+The proposed scaling is correct only if the remote server returns coordinates in the exact resized image coordinate system.
+The client must:
+1. EXIF-transpose and convert to RGB before measuring dimensions.
+2. Record the post-EXIF original dimensions.
+3. Preserve the exact encoded dimensions sent to the server.
+4. Rescale server coordinates using those sent dimensions—not only the server’s reported dimensions.
+5. Clamp all returned geometry.
+6. Validate box ordering and discard degenerate boxes/polygons.
+7. Scale MobileSAM prompt boxes before upload.
+8. Avoid scaling shapes twice when the server returns original dimensions.
+The API should require the server to return image_size: [width, height] for every image-processing endpoint, even if the client already knows its sent dimensions. The client should reject or warn on a mismatch rather than silently produce incorrect annotations.
+Prompt OBB integration complexity
+The proposed combined /v1/prompt-obb/detect endpoint is appropriate because the current local implementation performs DINO and MobileSAM for each image. However:
+- runPromptObb() currently expects intermediate detections, masks, fallback counts, and dropped counts.
+- The remote adapter should return the final shapes plus those counters in a controller-compatible structure.
+- The server must implement the same fallback semantics as obb_refine.py.
+- The remote response’s shape_type and point ordering must match oriented_shape() / LabelMe expectations.
+- The current service API list does not explicitly define the exact RemotePromptObbService method signature. That must be fixed before implementation.
+Server template gap
+No colab_worker/ directory or notebook template currently exists. The spec must define:
+- notebook location and file format,
+- exact installation commands,
+- model cache behavior,
+- startup output format for URL and bearer token,
+- shutdown behavior,
+- health response when no model is loaded,
+- maximum upload size,
+- concurrency behavior,
+- error response schema,
+- cleanup guarantees for in-memory images.
+python-multipart is not a desktop dependency requirement, but it is mandatory in the Colab worker environment. cloudflared, fastapi, and uvicorn likewise belong to the worker template/install cell, not necessarily the desktop requirements.txt.
+Testing gap
+Existing smoke tests cover local devices and local inference paths, but there is no remote transport layer or test coverage for:
+- remote device registration,
+- no local fallback for "remote",
+- token injection,
+- URL validation,
+- connection test behavior,
+- EXIF and JPEG coordinate scaling,
+- MobileSAM box scaling,
+- malformed server responses,
+- timeout/retry behavior,
+- low-spec bypass,
+- resume with a changed URL,
+- token exclusion from engine_runs.config,
+- remote readiness checks,
+- Prompt OBB combined response handling.
+2. Suggested Improvements to the Plan:
+ 1. Define a shared remote configuration object first.
+Use one validated structure for URL, token, timeout, and optional TLS behavior. Avoid passing separate ad-hoc strings through every service constructor.
+ 2. Keep remote selection preference-based and local resolution separate.
+Add is_remote_device() and handle it before resolve_device(). Do not make "remote" resolve to a Torch device.
+ 3. Add a single controller helper for remote mode.
+def _isRemote(self, device: str) -> bool:
+    return is_remote_device(device)
+Use it for:
+- low-spec forcing,
+- local thread context,
+- memory collection,
+- service selection,
+- validation,
+- resume configuration.
+ 4. Make RemoteInferenceClient the only HTTP owner.
+Adapters should know endpoint names and response conversion, but they should not each create their own httpx.Client.
+ 5. Use one persistent client per batch/job.
+Current service objects are cached on the window. The remote client should either be:
+- scoped to the adapter/service and explicitly closed in unload(), or
+- scoped to a job and closed in the worker’s finally block.
+Do not leave bearer-bearing clients alive indefinitely without a defined lifecycle.
+ 6. Separate preparation from per-image inference.
+- Grounding DINO: lazy server model load.
+- MobileSAM: per-image segmentation.
+- YOLO-E text: prepare() once, then predict() per image.
+- Prompt OBB: one combined request per image.
+- YOLO-E visual and DINOv2 keypoints should remain explicitly Phase 2 unless their server session protocol is designed now.
+ 7. Make the API response schema versioned.
+Add a response field such as "api_version": "1" or an /health contract version. This helps distinguish incompatible notebook versions from ordinary inference errors.
+ 8. Add an explicit “Remote GPU” readiness state.
+The dialog should show:
+- URL configured / missing,
+- token configured / missing,
+- last connection status,
+- server GPU from /health,
+- loaded models if available.
+ 9. Validate before starting a background job.
+All run buttons should reject an empty or invalid URL synchronously. The worker should still revalidate because options can come from resume or stale dialog state.
+10. Clarify scope in Phase 1.
+Recommended Phase 1 support:
+- Grounding DINO,
+- MobileSAM,
+- Prompt OBB combined endpoint,
+- YOLO-E text mode.
+Keep:
+- custom YOLO,
+- YOLO-E visual-reference session caching,
+- DINOv2 keypoints,
+- auto-segment toolbar,
+as later phases unless the service contracts are fully specified.
+11. Define failure policy per image.
+Preserve current batch semantics:
+- one image failure is recorded and the batch continues,
+- authentication/configuration failures should fail the whole job early,
+- cancellation should preserve already-written local results,
+- no remote result should be written unless its geometry passes validation.
+12. Add an API-level test fixture before UI work.
+Implement RemoteInferenceClient with httpx.MockTransport first. This will make coordinate and error behavior testable without Colab.
+13. Add explicit server privacy limits.
+The notebook should:
+- never persist uploaded image bytes,
+- avoid logging multipart contents,
+- clear references after each request,
+- enforce upload size and image pixel limits,
+- return only JSON geometry.
+14. Clarify security assumptions.
+A Cloudflare Quick Tunnel with a bearer token is suitable for a prototype, but the plan should specify:
+- token entropy,
+- token display/copy behavior,
+- no token in logs,
+- no token in crash messages,
+- HTTPS-only default,
+- localhost-only unauthenticated mode as an explicit opt-in.
+15. Add a final end-to-end validation batch.
+The build plan should require a mock end-to-end run for each Phase 1 engine before any real Colab testing.
+3. Updated prompt.md Diff / Additions:
+The following additions are recommended for prompt.md. They are proposed text only; no file was modified.
+@@
+ ### B. Sisi Client Desktop (AnnotationEngine)
++### B0. Scope and terminology
++
++- ``DEVICE_REMOTE`` is an explicit user-selected preference. ``auto`` must
++  remain local-only and must never silently select remote inference.
++- The remote URL and bearer token are runtime connection settings. The URL is
++  stored in QSettings; the token is stored encrypted using the project's
++  existing EncryptionManager/secret-storage convention.
++- Never pass ``"remote"`` into Torch, ONNX Runtime, or Ultralytics device
++  helpers. Remote selection must branch before local device resolution.
++- Phase 1 supports Grounding DINO, MobileSAM, Prompt OBB, and YOLO-E text
++  prompting. Custom YOLO, YOLO-E visual reference sessions, DINOv2 keypoints,
++  and Auto-Segment remain local-only until their Phase 2 contracts exist.
+@@
+ 1. **Device Registry (`annotation_engine/services/device.py`)**
+@@
+     - Update `resolve_device()`, `describe_device()`, and `is_accelerator()`
+       so they recognize `DEVICE_REMOTE` and **do not fall back to CPU/Auto
+       local**.
++    - Add `is_remote_device(preference)` and use it before every call to
++      ``resolve_device()``, ``torch_device()``, or
++      ``ultralytics_device()``.
++    - ``auto`` must never resolve to ``remote``.
+@@
+ 2. **Remote Inference Client & Service Adapters
+    (`annotation_engine/services/remote_inference.py`)**
+@@
+     - Use ``httpx.Client`` with connection pooling...
++    - The client owns URL normalization, Bearer authentication, timeouts,
++      bounded retry policy, response validation, and error classification.
++      Adapters must not create independent HTTP clients.
++    - Retry only connection failures and pre-response timeouts. Do not retry
++      an ambiguous completed POST unless the request has an idempotency key.
++    - Reject non-HTTP(S) URLs, redirects to another host, oversized images,
++      malformed JSON, missing ``image_size``, invalid geometry, and
++      coordinates that cannot be clamped safely.
+@@
+       - Saat menerima JSON `boxes` / `points` dari server, **kalikan kembali
+         koordinat dengan `(orig_w / sent_w, orig_h / sent_h)`**...
++      - The client must use EXIF-transposed dimensions and the exact encoded
++        JPEG dimensions. If the response includes ``image_size``, validate it
++        against the sent dimensions and fail safely on a mismatch.
+@@
+ 3. **Integrasi Controller & Pengaman `is_low_spec()`**
+@@
+       - Pada worker loop ... lewati ... saat
+         `is_remote_device(device)` bernilai `True`.
++      - Configuration/authentication errors fail the job before processing
++        images. A per-image inference error is recorded and the batch
++        continues, matching current local batch behavior.
++      - Do not write the remote URL or bearer token to ``engine_runs.config``.
++        Store only ``device: "remote"`` and ordinary non-secret run options.
++        Resume reads the current URL/token from QSettings/dialog state.
+@@
+ 4. **Integrasi UI**
+@@
+         - Tombol **Test Connection** yang memanggil `GET /health` secara
+           non-blocking...
++        - Display URL/token readiness and the last health-check result.
++          Never display or log the token.
++        - Changing device must refresh all tab readiness checks and run-button
++          states. Remote mode must be established before those checks run.
+@@
+ ### 3. Kontrak API FastAPI Minimal
+@@
+ Semua endpoint ... memeriksa `Authorization: Bearer <token>`.
++The worker must not persist uploaded image bytes. It must enforce an upload
++size/pixel limit, avoid logging multipart contents, release image references
++after each request, and return structured JSON errors.
++
++All image-processing responses must include:
++
++```json
++{"api_version": "1", "image_size": [width, height]}
++```
++
++`image_size` is the actual coordinate space used in the response. Boxes,
++points, polygons, labels, and score ranges must be validated before returning.
+@@
+ ### 4. Pembagian Fase Implementasi
+@@
+ 6. Tambah unit/smoke test headless...
++7. Add a mock end-to-end test for each Phase 1 adapter, including:
++   remote device selection, no local fallback, encrypted token settings,
++   changed-URL resume, timeout/auth classification, malformed responses,
++   EXIF/JPEG coordinate scaling, MobileSAM prompt-box scaling, and
++   per-image failure continuation.
+@@
+ ### Fase 2 — Dukungan Penuh Semua Engine & Optimasi
+@@
+ 3. **Auto-Segment Toolbar (`_maybeAutoSegment`)**...
++4. Before enabling Phase 2 remote engines, define explicit API contracts for
++   checkpoint identity, visual-reference sessions, DINOv2 feature transfer,
++   cancellation, idempotency, and server-side cache eviction.
+Additional clarification recommended for the API section:
+@@
+ 4. **`POST /v1/yoloe/predict`** *(Fase 1: Text prompts)*
+@@
+     - Response: `{"shapes": [...], "inference_ms": 55.0}`
++
++For every endpoint:
++
++- HTTP 401/403 means authentication/configuration failure and must not be
++  retried.
++- HTTP 413 means the client image limit was exceeded.
++- HTTP 422 means a request contract or geometry input is invalid.
++- HTTP 429/502/503/504 may be retried within the bounded retry policy.
++- The worker should return a stable JSON error shape:
++  `{"error": {"code": "...", "message": "..."}}`.
+4. Step-by-Step Build Batches for build Mode:
+Batch 1 — Freeze contracts and device semantics
+Files:
+- annotation_engine/services/device.py
+- annotation_engine/tests/smoke_device.py or existing device smoke coverage
+Work:
+1. Add DEVICE_REMOTE.
+2. Add is_remote_device().
+3. Add remote to list_devices().
+4. Update resolve_device(), describe_device(), and is_accelerator().
+5. Guard torch_device() and ultralytics_device() from receiving remote.
+6. Add tests for:
+- remote listing,
+- remote resolution remaining remote,
+- no fallback to CPU,
+- auto remaining local,
+- remote description,
+- accelerator classification.
+Gate: All existing device and low-spec tests remain green.
+Batch 2 — Build and test the HTTP transport only
+Files:
+- annotation_engine/services/remote_inference.py
+- new remote client smoke/unit test
+Work:
+ 1. Define RemoteConfig.
+ 2. Implement URL normalization and validation.
+ 3. Implement persistent httpx.Client.
+ 4. Add bearer authentication.
+ 5. Add connect/read/write/pool timeouts.
+ 6. Add bounded pre-response retry behavior.
+ 7. Add structured error classification.
+ 8. Implement health().
+ 9. Implement image EXIF transpose, RGB conversion, proportional resize, JPEG encoding, and dimension tracking.
+10. Implement coordinate rescaling/clamping helpers.
+11. Test using httpx.MockTransport.
+Gate: Transport tests cover authentication, retries, timeout classification, malformed JSON, dimensions, boxes, points, polygons, and invalid geometry.
+Batch 3 — Implement Grounding DINO remote adapter
+Files:
+- annotation_engine/services/remote_inference.py
+- Grounding DINO service smoke tests
+Work:
+1. Implement RemoteGroundingDINOService.
+2. Match the local .detect(...) interface.
+3. Send prompts and threshold as multipart/form data.
+4. Validate response labels, scores, boxes, and image_size.
+5. Rescale boxes to original EXIF-transposed dimensions.
+6. Implement .unload() and client lifecycle.
+7. Add a fake server response test.
+Gate: Remote Grounding DINO returns geometry equivalent to expected local-coordinate shapes.
+Batch 4 — Implement MobileSAM and Prompt OBB adapters
+Files:
+- annotation_engine/services/remote_inference.py
+- annotation_engine/services/obb_refine.py only if shared validation is needed
+- adapter tests
+Work:
+1. Implement RemoteMobileSAMService.
+2. Support labeled, oriented, and polygon results required by current controller code.
+3. Scale prompt boxes into sent-image coordinates.
+4. Rescale returned points back to original coordinates.
+5. Implement RemotePromptObbService using the combined endpoint.
+6. Preserve fallback and dropped counts.
+7. Validate oriented polygon point ordering and shape types.
+Gate: MobileSAM and Prompt OBB mocked responses produce controller-compatible results with correct coordinate scaling.
+Batch 5 — Implement YOLO-E text adapter
+Files:
+- annotation_engine/services/remote_inference.py
+- YOLO-E adapter tests
+Work:
+1. Implement RemoteYOLOEService.
+2. Support prepare(prompts, ...).
+3. Support per-image predict(...).
+4. Preserve polygon versus rectangle output behavior.
+5. Explicitly reject visual-reference mode in Phase 1 with a clear error if it reaches the adapter.
+Gate: Text prompting works through the mocked API and local checkpoint/encoder readiness is not required in remote mode.
+Batch 6 — Integrate factories and low-spec guards
+Files:
+- annotation_engine/ui/main_window_mixins/auto_annotate.py
+Work:
+1. Add remote configuration extraction/validation.
+2. Update Grounding DINO, MobileSAM, YOLO-E, and Prompt OBB factories.
+3. Change low-spec guards to:
+if is_low_spec() and not is_remote_device(device):
+    device = DEVICE_CPU
+    low_spec = True
+4. Skip inference_threads(), maybe_collect_memory(), and local thread retuning for remote jobs.
+5. Keep local service behavior unchanged.
+6. Ensure remote service/client cleanup occurs in finally.
+7. Fail configuration/auth errors before starting image iteration.
+8. Keep per-image failure continuation.
+9. Persist only "device": "remote" in engine-run config.
+Gate: Existing local smoke suite remains green; new controller tests prove remote selection never instantiates local services.
+Batch 7 — Add shared Remote UI configuration
+Files:
+- annotation_engine/ui/dialogs/auto_annotate/dialog.py
+- possibly common.py
+- encryption/secret helper module only if existing helpers cannot be reused
+Work:
+ 1. Add remote URL field.
+ 2. Add token field with show/hide control.
+ 3. Store URL in QSettings.
+ 4. Store token encrypted using the existing secret convention.
+ 5. Add non-blocking Test Connection.
+ 6. Display health GPU information in device_detail.
+ 7. Add URL/token readiness state.
+ 8. Refresh all tab states after device changes.
+ 9. Inject remote settings into all emitted payloads.
+10. Ensure resume uses current dialog/QSettings values.
+Gate: Dialog smoke tests cover local-to-remote switching, persistence, connection test, and missing configuration.
+Batch 8 — Remove local readiness blockers
+Files:
+- grounding_dino_tab.py
+- mobile_sam_tab.py
+- prompt_obb_tab.py
+- yoloe_tab.py
+- possibly yolo_tab.py for explicit local-only labeling
+Work:
+1. Disable or annotate Grounding DINO local performance controls in remote mode.
+2. Bypass MobileSAM local checkpoint checks remotely.
+3. Change Prompt OBB status from hardcoded "Local" to remote status.
+4. Bypass YOLO-E checkpoint/encoder checks for remote text mode.
+5. Keep custom YOLO local-only and state that limitation clearly.
+6. Require a configured remote URL before emitting any remote run.
+Gate: Remote run buttons enable with no local model files; local run buttons retain current readiness behavior.
+Batch 9 — Resume, cancellation, and batch durability
+Files:
+- auto_annotate.py
+- relevant dialog mixins
+- database tests only if needed
+Work:
+1. Resume a remote Grounding DINO/YOLO-compatible run using current URL/token.
+2. Confirm URL/token are absent from engine_runs.config.
+3. Preserve completed local writes after cancellation.
+4. Distinguish configuration failure from per-image failure.
+5. Test tunnel URL changes between interrupted run and resume.
+Gate: Resume tests demonstrate that a Colab restart requires only changing the current remote URL.
+Batch 10 — Build the Colab worker template
+Files:
+- colab_worker/annotation_engine_worker.ipynb
+- optional worker README if requested
+Work:
+ 1. Install FastAPI, Uvicorn, python-multipart, cloudflared, and model dependencies.
+ 2. Generate a high-entropy bearer token.
+ 3. Start FastAPI and Uvicorn.
+ 4. Start Cloudflare Quick Tunnel with fallback instructions for pyngrok.
+ 5. Implement /health.
+ 6. Implement Phase 1 inference endpoints.
+ 7. Add per-model lazy loading and GPU locks.
+ 8. Keep image handling in memory.
+ 9. Add optional Google Drive mounting for model/Hugging Face caches.
+10. Print URL and token clearly without placing them in inference logs.
+Gate: The notebook can be started on Colab T4 and passes the desktop client’s mocked/real contract checks.
+Batch 11 — Full verification
+ 1. Run all existing offscreen smoke tests.
+ 2. Run all remote transport and adapter tests.
+ 3. Run dialog readiness tests.
+ 4. Run controller integration tests.
+ 5. Perform one real Grounding DINO request through a temporary worker.
+ 6. Perform one real MobileSAM request.
+ 7. Perform one real Prompt OBB request.
+ 8. Perform one real YOLO-E text request.
+ 9. Verify local annotations, resume records, cancellation, and export behavior.
+10. Run git diff --check and inspect that no token, URL secret, dataset bytes, or unrelated files are included.
+No files were modified during this audit.

@@ -9,7 +9,7 @@ from annotation_engine.config import (
 )
 from annotation_engine.core.database import (
     create_project, get_project, get_all_projects, get_project_images,
-    get_annotation, add_recent_project, get_project_labels,
+    get_image, get_annotation, add_recent_project, get_project_labels,
     get_project_annotations, get_last_image_id,
 )
 from annotation_engine.core.image_store import purge_cache
@@ -345,10 +345,27 @@ class ProjectMixin:
             label_visibility=visibility,
         )
 
+    def _syncGridImageMetadata(self, rows=None):
+        """Refresh the grid's in-memory image rows from the database.
+
+        Dimensions are backfilled and ``has_annotation`` is set by background
+        jobs (e.g. an SSH fetch or an auto-annotate run on non-open images).
+        The grid holds its own copies of those rows, so without this its
+        overlays scale against missing dimensions and the annotated badge stays
+        off until the project is reloaded.
+        """
+        if not self.current_project_id:
+            return
+        if rows is None:
+            rows = get_project_images(self.current_project_id)
+        if rows:
+            self.sidebar.updateImageMetadata(rows)
+
     def _syncGridAnnotations(self):
         """Reload saved annotations and label metadata into the grid overlays."""
         if not self.current_project_id:
             return
+        self._syncGridImageMetadata()
         annotations = get_project_annotations(self.current_project_id)
         colors, visibility = self._gridLabelMeta()
         self.sidebar.setAnnotationData(
@@ -356,3 +373,4 @@ class ProjectMixin:
             label_colors=colors,
             label_visibility=visibility,
         )
+        self._updateEmptyProjectBanner()

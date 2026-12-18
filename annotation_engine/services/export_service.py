@@ -7,7 +7,7 @@ import json
 import yaml
 import shutil
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from collections import defaultdict
 
 from annotation_engine.core.database import (
@@ -40,24 +40,78 @@ class ExportService:
         # Optional callback(image) -> local path, used for SSH projects whose
         # images are only cached on demand.
         self.image_resolver = image_resolver
-        self.skipped_images = 0
+        # Structured, per-image outcomes. ``skipped`` holds images that could
+        # not be read at all; ``failed`` holds images that resolved but whose
+        # copy/write raised. Both carry the filename and a human-readable
+        # reason so the results dialog can explain what went wrong.
+        self.skipped: List[Dict[str, Any]] = []
+        self.failed: List[Dict[str, Any]] = []
 
-    def _resolveImageSource(self, image: dict) -> Optional[Path]:
-        """Return a local path for an image, fetching it on demand if needed."""
+    @property
+    def skipped_images(self) -> int:
+        """Number of images that could not be read (backward-compatible count)."""
+        return len(self.skipped)
+
+    @property
+    def failed_images(self) -> int:
+        """Number of images that resolved but failed to export."""
+        return len(self.failed)
+
+    @property
+    def errors(self) -> List[Dict[str, Any]]:
+        """Every skip and failure record, in the order they occurred."""
+        return self.skipped + self.failed
+
+    def _record_skip(self, image: dict, reason: Optional[str]) -> None:
+        """Record an image that could not be read at all."""
+        self.skipped.append({
+            'image_id': image.get('id'),
+            'filename': image.get('filename'),
+            'relative_path': image.get('relative_path'),
+            'reason': reason or 'image could not be read',
+        })
+
+    def _record_failure(self, image: dict, exc: BaseException) -> None:
+        """Record an image whose copy/write raised; the export keeps going."""
+        text = str(exc)
+        reason = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+        first = not self.failed
+        self.failed.append({
+            'image_id': image.get('id'),
+            'filename': image.get('filename'),
+            'relative_path': image.get('relative_path'),
+            'reason': reason,
+        })
+        # The first failure carries the traceback; later ones are only a line
+        # so a systemic failure does not flood the log.
+        if first:
+            logger.exception("Export failed for %s", image.get('filename'))
+        else:
+            logger.warning("Export failed for %s: %s", image.get('filename'), reason)
+
+    def _resolveImageSource(self, image: dict) -> Tuple[Optional[Path], Optional[str]]:
+        """Return ``(path, reason)`` for an image, fetching it on demand.
+
+        ``path`` is ``None`` when the image cannot be resolved, in which case
+        ``reason`` explains why so the caller can record a structured skip.
+        """
         if is_db_image(image):
             resolved = resolve_image_path(image, self.project)
-            return Path(resolved) if resolved else None
+            if resolved:
+                return Path(resolved), None
+            return None, "database image data missing or could not be materialised"
         local = self.base_path / image['relative_path']
         if local.exists():
-            return local
+            return local, None
         if self.image_resolver is not None:
             try:
                 resolved = self.image_resolver(image)
-            except Exception:
-                resolved = None
+            except Exception as exc:
+                return None, f"image fetch failed: {exc}"
             if resolved and Path(resolved).exists():
-                return Path(resolved)
-        return None
+                return Path(resolved), None
+            return None, "image could not be fetched"
+        return None, "local file missing"
     
     def _get_category_mapping(self, include_polygons: bool, include_keypoints: bool,
                               include_obb: bool) -> Dict:
@@ -169,14 +223,15 @@ class ExportService:
         that were imported without a split; images that already carry a split
         keep it. A zero test weight means no test split is produced.
         """
+        # Structural setup: a failure here aborts the whole export because there
+        # is no per-image work to salvage, so it is deliberately not collected.
         try:
-            current = None
             output_dir = Path(output_dir)
             output_dir.mkdir(parents=True, exist_ok=True)
-            
+
             images_root = output_dir / 'images'
             labels_root = output_dir / 'labels'
-            
+
             # Precompute each image's split (only meaningful when grouping).
             split_by_id: Dict[int, str] = {}
             if use_split:
@@ -188,12 +243,12 @@ class ExportService:
             else:
                 images_root.mkdir(parents=True, exist_ok=True)
                 labels_root.mkdir(parents=True, exist_ok=True)
-            
+
             # Get category mapping
             categories = self._get_category_mapping(
                 include_polygons, include_keypoints, include_obb
             )
-            
+
             # Write data.yaml (only when grouping by split), listing only the
             # splits that actually receive images.
             if use_split:
@@ -207,20 +262,27 @@ class ExportService:
                 data_yaml['names'] = [
                     name for name, _ in sorted(categories.items(), key=lambda x: x[1])
                 ]
-                
+
                 with open(output_dir / 'data.yaml', 'w') as f:
                     yaml.dump(data_yaml, f, default_flow_style=False)
-            
-            # Process images
-            total = len(self.images)
-            for i, image in enumerate(self.images):
-                current = image
-                if progress_callback:
-                    progress_callback(
-                        int((i / total) * 100),
-                        f"Exporting {image['filename']}"
-                    )
-                
+        except InterruptedError:
+            logger.info("YOLO export cancelled")
+            raise
+        except Exception:
+            logger.exception("YOLO export error")
+            raise
+
+        # Process images. A single bad image is collected and skipped; it never
+        # aborts the rest of the export.
+        total = len(self.images)
+        for i, image in enumerate(self.images):
+            if progress_callback:
+                progress_callback(
+                    int((i / total) * 100),
+                    f"Exporting {image['filename']}"
+                )
+
+            try:
                 # Determine destination folders
                 if use_split:
                     split = split_by_id.get(image['id'], 'train')
@@ -229,18 +291,18 @@ class ExportService:
                 else:
                     img_dst_dir = images_root
                     lbl_dst_dir = labels_root
-                
+
                 # Copy image
-                src = self._resolveImageSource(image)
+                src, reason = self._resolveImageSource(image)
                 if src is None:
-                    # Remote image that could not be fetched: skip rather than
-                    # abort the whole export.
-                    self.skipped_images += 1
+                    # Remote/database image that could not be read: record it
+                    # and keep exporting the rest.
+                    self._record_skip(image, reason)
                     continue
                 dst = img_dst_dir / image['filename']
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-                
+
                 # Annotations were loaded once in __init__.
                 shapes = self.annotations.get(image['id'], [])
                 if not shapes:
@@ -248,22 +310,22 @@ class ExportService:
                     label_file = lbl_dst_dir / f"{Path(image['filename']).stem}.txt"
                     label_file.touch()
                     continue
-                
+
                 # Convert shapes to YOLO format
                 yolo_lines = []
                 img_width = image['width'] or 1
                 img_height = image['height'] or 1
-                
+
                 for shape in shapes:
                     label = shape.get('label', 'unknown')
                     shape_type = shape.get('shape_type', 'polygon')
                     points = shape.get('points', [])
-                    
+
                     if label not in categories:
                         continue
-                    
+
                     cat_id = categories[label]
-                    
+
                     if shape_type == 'rectangle' and len(points) >= 2:
                         # Bounding box
                         x1, y1 = points[0]
@@ -272,9 +334,9 @@ class ExportService:
                         y_center = (y1 + y2) / 2 / img_height
                         width = abs(x2 - x1) / img_width
                         height = abs(y2 - y1) / img_height
-                        
+
                         yolo_lines.append(f"{cat_id} {x_center:.6f} {y_center:.6f} {width:.6f} {height:.6f}")
-                    
+
                     elif shape_type == 'oriented_rectangle' and len(points) >= 4:
                         # Oriented bounding box: class_id + 4 normalized corners.
                         if include_obb:
@@ -283,17 +345,17 @@ class ExportService:
                                 corners.append(f"{x / img_width:.6f}")
                                 corners.append(f"{y / img_height:.6f}")
                             yolo_lines.append(f"{cat_id} " + " ".join(corners))
-                    
+
                     elif shape_type == 'polygon' and len(points) >= 3:
                         # Polygon (YOLO seg format)
                         normalized = []
                         for x, y in points:
                             normalized.append(f"{x / img_width:.6f}")
                             normalized.append(f"{y / img_height:.6f}")
-                        
+
                         if include_polygons:
                             yolo_lines.append(f"{cat_id} " + " ".join(normalized))
-                    
+
                     elif shape_type == 'point' and len(points) >= 1:
                         # Keypoint
                         if include_keypoints:
@@ -305,31 +367,31 @@ class ExportService:
                             kp_x = x / img_width
                             kp_y = y / img_height
                             visibility = 2  # visible
-                            
+
                             # Need a bbox for keypoints - use small box around point
                             box_size = 0.01
                             yolo_lines.append(
                                 f"{cat_id} {x_center:.6f} {y_center:.6f} {box_size:.6f} {box_size:.6f} "
                                 f"{kp_x:.6f} {kp_y:.6f} {visibility}"
                             )
-                
+
                 # Write label file
                 label_file = lbl_dst_dir / f"{Path(image['filename']).stem}.txt"
                 with open(label_file, 'w') as f:
                     f.write('\n'.join(yolo_lines))
-            
-            if progress_callback:
-                progress_callback(100, f"Exported {total} images to YOLO format")
-            
-            return True
-            
-        except Exception as e:
-            logger.exception("YOLO export error")
-            if current is not None:
-                raise RuntimeError(
-                    f"Failed to export {current['filename']}: {e}"
-                ) from e
-            raise
+
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                # One bad image must not abort the export: record it and move
+                # on. The caller reports the collected list.
+                self._record_failure(image, exc)
+                continue
+
+        if progress_callback:
+            progress_callback(100, f"Exported {total} images to YOLO format")
+
+        return True
     
     def export_labelme(
         self,
@@ -348,31 +410,42 @@ class ExportService:
         Every shape is written verbatim, so circles, LineStrips, masks and
         other non-rectangle kinds survive the round trip.
         """
+        # Structural setup: a failure here aborts the export (nothing per-image
+        # to salvage), so it is not collected.
         try:
-            current = None
             output_dir = Path(output_dir)
             labels_dir = output_dir / 'labels'
             images_dir = output_dir / 'images'
             labels_dir.mkdir(parents=True, exist_ok=True)
             if copy_images:
                 images_dir.mkdir(parents=True, exist_ok=True)
+        except InterruptedError:
+            logger.info("LabelMe export cancelled")
+            raise
+        except Exception:
+            logger.exception("LabelMe export error")
+            raise
 
-            total = len(self.images)
-            for i, image in enumerate(self.images):
-                current = image
-                if progress_callback:
-                    progress_callback(
-                        int((i / total) * 100),
-                        f"Exporting {image['filename']}"
-                    )
+        total = len(self.images)
+        for i, image in enumerate(self.images):
+            if progress_callback:
+                progress_callback(
+                    int((i / total) * 100),
+                    f"Exporting {image['filename']}"
+                )
 
+            try:
                 if copy_images:
-                    src = self._resolveImageSource(image)
-                    dst = images_dir / image['filename']
+                    src, reason = self._resolveImageSource(image)
                     if src is not None:
-                        shutil.copy2(src, dst)
+                        try:
+                            shutil.copy2(src, images_dir / image['filename'])
+                        except Exception as exc:
+                            # Keep going: the annotation JSON below is still
+                            # valuable even when the image copy failed.
+                            self._record_failure(image, exc)
                     else:
-                        self.skipped_images += 1
+                        self._record_skip(image, reason)
 
                 shapes = self.annotations.get(image['id'], [])
 
@@ -387,19 +460,16 @@ class ExportService:
                     payload,
                     labels_dir / f"{Path(image['filename']).stem}.json"
                 )
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                self._record_failure(image, exc)
+                continue
 
-            if progress_callback:
-                progress_callback(100, f"Exported {total} images to LabelMe format")
+        if progress_callback:
+            progress_callback(100, f"Exported {total} images to LabelMe format")
 
-            return True
-
-        except Exception as e:
-            logger.exception("LabelMe export error")
-            if current is not None:
-                raise RuntimeError(
-                    f"Failed to export {current['filename']}: {e}"
-                ) from e
-            raise
+        return True
 
     def export_both(
         self,

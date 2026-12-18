@@ -19,11 +19,18 @@ config.SSH_CACHE_DIR = TMP / "ssh_cache"
 config.SSH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 import annotation_engine.core.database as dbm
 dbm.DATABASE_PATH = config.DATABASE_PATH
+# Keep the encryption key for stored SSH secrets inside this test folder.
+import annotation_engine.utils.encryption as encryption_module
+encryption_module.APP_DATA_DIR = TMP
 
 from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtCore import QEventLoop, QTimer, QSettings
 
 app = QApplication([])
+app.setOrganizationName("AnnotationEngineSSHTest")
+app.setApplicationName("AnnotationEngineSSHTest")
+QSettings.setDefaultFormat(QSettings.IniFormat)
+QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(TMP))
 failures = []
 
 
@@ -101,6 +108,220 @@ from annotation_engine.services.ssh_client import (
 password, key_file = decode_secret(encode_secret("hunter2", "/keys/id_rsa"))
 check("secret password roundtrip", password == "hunter2", password)
 check("secret key file roundtrip", key_file == "/keys/id_rsa", key_file)
+
+# --------------------------------------------------- saved SSH credentials
+from annotation_engine.services.ssh_credentials import (
+    SETTINGS_KEY, find_connection, save_connection, saved_connections,
+)
+from annotation_engine.ui.dialogs.ssh_import import SSHImportDialog
+
+QSettings().remove(SETTINGS_KEY)
+check("saving a connection succeeds",
+      save_connection("Example.COM", 2200, "alice", "s3cret!", "/keys/a"))
+connections = saved_connections()
+check("saved connection roundtrips",
+      connections and connections[0]["host"] == "Example.COM"
+      and connections[0]["port"] == 2200
+      and connections[0]["username"] == "alice"
+      and connections[0]["password"] == "s3cret!"
+      and connections[0]["key_file"] == "/keys/a",
+      connections[:1])
+raw_settings = str(QSettings().value(SETTINGS_KEY, ""))
+check("the password is not stored in plaintext",
+      "s3cret!" not in raw_settings, raw_settings)
+check("saved connection matches case-insensitively",
+      (find_connection("example.com") or {}).get("password") == "s3cret!",
+      find_connection("example.com"))
+save_connection("example.com", 2200, "alice", "newpass", "")
+connections = [
+    item for item in saved_connections() if item["host"] == "example.com"
+]
+check("re-saving updates the existing entry instead of duplicating",
+      len(connections) == 1 and connections[0]["password"] == "newpass",
+      connections)
+save_connection("example.com", 2200, "bob", "bobpass", "")
+connections = [
+    item for item in saved_connections() if item["host"] == "example.com"
+]
+check("a second username on the same host is a separate entry",
+      len(connections) == 2, connections)
+check("lookup narrows by username",
+      (find_connection("example.com", username="bob") or {}).get("password")
+      == "bobpass"
+      and (find_connection("example.com", username="alice") or {}).get("password")
+      == "newpass")
+check("most recent connection comes first",
+      saved_connections()[0]["username"] == "bob", saved_connections())
+save_connection("other.host", 22, "carol", "c", "")
+check("another host is remembered too",
+      (find_connection("other.host") or {}).get("username") == "carol")
+# Corrupt settings must be ignored rather than break the dialog.
+QSettings().setValue(SETTINGS_KEY, "not-json")
+check("corrupt saved credentials are ignored",
+      find_connection("example.com") is None
+      and find_connection("other.host") is None,
+      saved_connections())
+QSettings().remove(SETTINGS_KEY)
+# Credentials already stored on remote-project rows prefill older projects.
+project_connection = find_connection("127.0.0.1", username="user")
+check("existing remote project credentials are offered as a fallback",
+      project_connection is not None
+      and project_connection["username"] == "user",
+      project_connection)
+
+# Dialog prefills the most recently saved server and shows the history list.
+QSettings().remove(SETTINGS_KEY)
+save_connection("first.example", 2201, "alice", "firstpass", "/keys/first")
+save_connection("second.example", 2202, "bob", "secondpass", "/keys/second")
+dialog = SSHImportDialog()
+check("dialog opens prefilled with the latest connection",
+      dialog.host_combo.currentText() == "second.example"
+      and dialog.port_spin.value() == 2202
+      and dialog.user_edit.text() == "bob"
+      and dialog.password_edit.text() == "secondpass"
+      and dialog.key_edit.text() == "/keys/second",
+      (dialog.host_combo.currentText(), dialog.port_spin.value(),
+       dialog.user_edit.text()))
+labels = [dialog.host_combo.itemText(i)
+          for i in range(dialog.host_combo.count())]
+check("history dropdown lists saved servers, most recent first",
+      labels == ["bob@second.example:2202", "alice@first.example:2201"],
+      labels)
+dialog.dir_edit.setText("/keep/this/dir")
+dialog.host_combo.setCurrentIndex(1)
+dialog.host_combo.activated.emit(1)
+check("picking a history row fills that server's credentials",
+      dialog.host_combo.currentText() == "first.example"
+      and dialog.port_spin.value() == 2201
+      and dialog.user_edit.text() == "alice"
+      and dialog.password_edit.text() == "firstpass"
+      and dialog.key_edit.text() == "/keys/first",
+      (dialog.host_combo.currentText(), dialog.port_spin.value(),
+       dialog.user_edit.text()))
+check("picking a history row leaves the remote directory alone",
+      dialog.dir_edit.text() == "/keep/this/dir", dialog.dir_edit.text())
+dialog.host_combo.setEditText("FIRST.example")
+dialog.host_combo.lineEdit().editingFinished.emit()
+check("editing the host fills that server's saved credentials",
+      dialog.port_spin.value() == 2201
+      and dialog.user_edit.text() == "alice"
+      and dialog.password_edit.text() == "firstpass"
+      and dialog.key_edit.text() == "/keys/first",
+      (dialog.host_combo.currentText(), dialog.port_spin.value(),
+       dialog.user_edit.text()))
+dialog.host_combo.setEditText("unknown.example")
+dialog.host_combo.lineEdit().editingFinished.emit()
+check("an unknown host leaves the entered details untouched",
+      dialog.user_edit.text() == "alice"
+      and dialog.password_edit.text() == "firstpass",
+      (dialog.user_edit.text(), dialog.password_edit.text()))
+dialog.close()
+
+# Successful connections are saved and appear in the history immediately.
+class _FakeDialogClient:
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.closed = False
+    def connect(self):
+        if self.fail:
+            from annotation_engine.services.ssh_client import SSHConnectionError
+            raise SSHConnectionError("denied")
+        return self
+    def list_images(self, remote_dir, recursive=True):
+        return [("a.jpg", 10)]
+    def close(self):
+        self.closed = True
+
+QSettings().remove(SETTINGS_KEY)
+dialog = SSHImportDialog()
+dialog.host_combo.setEditText("good.example")
+dialog.port_spin.setValue(2222)
+dialog.user_edit.setText("dana")
+dialog.password_edit.setText("goodpass")
+dialog.dir_edit.setText("/data")
+dialog._make_client = lambda: _FakeDialogClient(fail=False)
+dialog.testConnection()
+check("a successful test saves the credentials",
+      (find_connection("good.example", username="dana") or {}).get("password")
+      == "goodpass",
+      saved_connections())
+check("a successful connection adds the server to the history dropdown",
+      dialog.host_combo.itemText(0) == "dana@good.example:2222"
+      and dialog.host_combo.itemData(0)["host"] == "good.example",
+      [dialog.host_combo.itemText(i)
+       for i in range(dialog.host_combo.count())])
+dialog.close()
+
+dialog = SSHImportDialog()
+dialog.host_combo.setEditText("bad.example")
+dialog.port_spin.setValue(22)
+dialog.user_edit.setText("eve")
+dialog.password_edit.setText("wrongpass")
+dialog.dir_edit.setText("/data")
+dialog._make_client = lambda: _FakeDialogClient(fail=True)
+dialog.testConnection()
+check("a failed connection does not save credentials",
+      find_connection("bad.example") is None, saved_connections())
+check("a failed connection does not add a history row",
+      all(dialog.host_combo.itemData(i)["host"] != "bad.example"
+          for i in range(dialog.host_combo.count())),
+      [dialog.host_combo.itemText(i)
+       for i in range(dialog.host_combo.count())])
+dialog.close()
+
+# A failed connection must not overwrite credentials that already worked.
+save_connection("keep.example", 22, "frank", "rightpass", "")
+dialog = SSHImportDialog()
+dialog.host_combo.setEditText("keep.example")
+dialog.user_edit.setText("frank")
+dialog.password_edit.setText("wrongpass")
+dialog.dir_edit.setText("/data")
+dialog._make_client = lambda: _FakeDialogClient(fail=True)
+dialog.testConnection()
+check("a failed connection leaves the saved password intact",
+      (find_connection("keep.example") or {}).get("password") == "rightpass",
+      saved_connections())
+dialog.close()
+
+# Forget one server from the history.
+QSettings().remove(SETTINGS_KEY)
+save_connection("one.example", 22, "ann", "annpass", "")
+save_connection("two.example", 22, "ben", "benpass", "")
+dialog = SSHImportDialog()
+dialog._forgetCurrentServer()
+check("forgetting the current server removes only that entry",
+      find_connection("two.example") is None
+      and (find_connection("one.example") or {}).get("password") == "annpass",
+      saved_connections())
+check("forgetting updates the history dropdown",
+      dialog.host_combo.count() == 1
+      and dialog.host_combo.itemText(0) == "ann@one.example:22",
+      [dialog.host_combo.itemText(i)
+       for i in range(dialog.host_combo.count())])
+dialog.close()
+
+# Clear the whole history (with confirmation).
+dialog = SSHImportDialog()
+from PySide6.QtWidgets import QMessageBox
+_original_question = QMessageBox.question
+QMessageBox.question = staticmethod(
+    lambda *args, **kwargs: QMessageBox.Yes
+)
+try:
+    dialog._clearHistory()
+finally:
+    QMessageBox.question = _original_question
+check("clearing history removes every saved server",
+      saved_connections() == [], saved_connections())
+check("clearing history empties the dropdown",
+      dialog.host_combo.count() == 0,
+      [dialog.host_combo.itemText(i)
+       for i in range(dialog.host_combo.count())])
+check("cleared history does not fall back to old project rows",
+      find_connection("127.0.0.1") is None,
+      saved_connections())
+dialog.close()
+QSettings().remove(SETTINGS_KEY)
 
 
 # ------------------------------------------------------------- fake SFTP client
@@ -313,6 +534,147 @@ local_id = dbm.add_image(local_pid, "x.png", "images/x.png", 10, 10, 1, None)
 window.current_project_id = local_pid
 local_path = window.ensure_local_image(dbm.get_image(local_id))
 check("local project returns local path", Path(local_path).exists(), local_path)
+
+
+# --------------------------------------- worker-side remote image resolution
+# Auto-annotate runs resolve images on the worker thread: an unloaded remote
+# image must be fetched on demand instead of relying on the grid having
+# scrolled it into view.
+resolve_cache = TMP / "resolve_cache"
+pid_resolve = create_remote_project(
+    "RemoteResolve", resolve_cache, "127.0.0.1", 22, "user", "/data/resolve"
+)
+r1_id = add_image(pid_resolve, "r1.jpg", "sub/r1.jpg", None, None, 5, None)
+r2_id = add_image(pid_resolve, "r2.jpg", "sub/r2.jpg", None, None, 5, None)
+
+window.current_project_id = pid_resolve
+fetches.clear()
+resolver = window._remoteImageResolver(pid_resolve)
+r1 = dbm.get_image(r1_id)
+resolved_path = resolver(r1)
+check("resolver fetches an unloaded remote image",
+      resolved_path is not None and Path(resolved_path).exists(),
+      resolved_path)
+check("resolver fetches from the remote dir",
+      fetches == ["/data/resolve/sub/r1.jpg"], fetches)
+fetches.clear()
+again = resolver(r1)
+check("resolver reuses a cached remote image",
+      again == resolved_path and fetches == [], fetches)
+resolver.close()
+
+
+class FailingRemoteClient(FakeRemoteClient):
+    def fetch(self, remote_path, local_path):
+        return False
+
+
+window._newSshClient = lambda project_id: FailingRemoteClient()
+failing_resolver = window._remoteImageResolver(pid_resolve)
+check("a failed remote fetch resolves to None",
+      failing_resolver(dbm.get_image(r2_id)) is None)
+failing_resolver.close()
+
+# The shared helper resolves cached images, collects the rest, and reports
+# fetch progress without raising.
+window._newSshClient = lambda project_id: None
+messages = []
+tasks = [
+    {"image_id": r1_id, "filename": "r1.jpg", "image": dbm.get_image(r1_id)},
+    {"image_id": r2_id, "filename": "r2.jpg", "image": dbm.get_image(r2_id)},
+]
+resolved_tasks, unavailable = window._resolveJobTasks(
+    tasks, pid_resolve,
+    lambda percent, message: messages.append((percent, message)),
+)
+check("worker helper keeps the cached image",
+      [task["image_id"] for task in resolved_tasks] == [r1_id],
+      resolved_tasks)
+check("worker helper attaches the local path",
+      resolved_tasks and Path(resolved_tasks[0]["image_path"]).exists(),
+      resolved_tasks)
+check("worker helper collects unreadable images",
+      unavailable == ["r2.jpg"], unavailable)
+check("worker helper reports fetch progress",
+      any("r2.jpg" in message for _, message in messages), messages)
+window._newSshClient = lambda project_id: FakeRemoteClient()
+
+# A real auto-annotate run fetches an unloaded remote image before inference.
+pid_engine = create_remote_project(
+    "RemoteEngine", TMP / "engine_cache", "127.0.0.1", 22, "user",
+    "/data/engine",
+)
+e1_id = add_image(pid_engine, "e1.jpg", "sub/e1.jpg", None, None, 5, None)
+add_image(pid_engine, "bad.jpg", "sub/bad.jpg", None, None, 5, None)
+window.current_project_id = pid_engine
+window.current_image_id = None
+window.annotations_dirty = False
+fetches.clear()
+
+
+class SelectiveRemoteClient(FakeRemoteClient):
+    def fetch(self, remote_path, local_path):
+        if remote_path.endswith("bad.jpg"):
+            return False
+        return super().fetch(remote_path, local_path)
+
+
+window._newSshClient = lambda project_id: SelectiveRemoteClient()
+
+
+class FakeYoloService:
+    device_description = "cpu"
+
+    def __init__(self):
+        self.paths = []
+
+    def load(self, progress_callback=None):
+        if progress_callback is not None:
+            progress_callback(100, "loaded")
+        return {"task": "detect", "names": {0: "x"}}
+
+    def predict(self, image_path, labels, conf, iou,
+                progress_callback=None, *, low_spec=False):
+        self.paths.append(str(image_path))
+        return []
+
+    def unload(self):
+        pass
+
+
+fake_yolo = FakeYoloService()
+window.yoloService = lambda model_path, device=None: fake_yolo
+_orig_run_job = window._runBackgroundJob
+
+
+def _run_now(job_type, worker, on_done, on_error, *, title):
+    on_done(worker(progress_callback=lambda percent, message: None))
+    return "test-job"
+
+
+window._runBackgroundJob = _run_now
+window.runYolo({
+    "model_path": "/tmp/model.pt", "labels": ["x"],
+    "scope": "all", "device": "cpu",
+})
+window._runBackgroundJob = _orig_run_job
+check("auto-annotate fetches unloaded remote images",
+      len(fake_yolo.paths) == 1 and Path(fake_yolo.paths[0]).exists(),
+      fake_yolo.paths)
+check("auto-annotate used the fetched remote path",
+      fetches == ["/data/engine/sub/e1.jpg"], fetches)
+check("an unfetchable remote image does not abort the run",
+      "could not be read" in (window.status_bar.currentMessage() or "")
+      and "bad.jpg" in (window.status_bar.currentMessage() or ""),
+      window.status_bar.currentMessage())
+from annotation_engine.services.yolo_service import yolo_engine_key
+check("auto-annotate marks only processed images done",
+      dbm.engine_done_ids(pid_engine, yolo_engine_key("/tmp/model.pt"))
+      == {e1_id},
+      dbm.engine_done_ids(pid_engine, yolo_engine_key("/tmp/model.pt")))
+check("auto-annotate completed its run record",
+      dbm.get_resumable_engine_run(pid_engine, "yolo") is None)
+window._newSshClient = lambda project_id: FakeRemoteClient()
 
 
 # ------------------------------------------- sync button visibility (SSH only)
@@ -555,6 +917,170 @@ window.current_project_id = local_pid
 _messages.clear()
 window.syncToServer()
 check("sync on local project is rejected", bool(_messages), _messages)
+
+# ------------------------------------ SSH import + auto-annotate grid refresh
+# Regression: a project imported over SSH starts with unknown dimensions and
+# no annotations. After auto-annotate finishes, the empty-project banner must
+# hide and the grid rows must pick up the new dimensions/annotated flag without
+# reloading the project.
+import annotation_engine.ui.main_window_mixins.auto_annotate as mw_auto
+
+refresh_png = TMP / "refresh.png"
+_pm = QPixmap(320, 240)
+_pm.fill(QColor("white"))
+_pm.save(str(refresh_png))
+refresh_bytes = refresh_png.read_bytes()
+
+refresh_cache = TMP / "refresh_cache"
+pid_refresh = create_remote_project(
+    "RemoteRefresh", refresh_cache, "127.0.0.1", 22, "user",
+    "/data/refresh",
+)
+f1_id = add_image(pid_refresh, "f1.png", "sub/f1.png", None, None, 10, None)
+f2_id = add_image(pid_refresh, "f2.png", "sub/f2.png", None, None, 10, None)
+
+
+class PngRemoteClient(FakeRemoteClient):
+    def fetch(self, remote_path, local_path):
+        Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(local_path).write_bytes(refresh_bytes)
+        return True
+
+
+window._newSshClient = lambda project_id: PngRemoteClient()
+window.sshClientForProject = lambda project_id: PngRemoteClient()
+window.current_image_id = None
+window.loadProject(pid_refresh)
+app.processEvents()
+check("fresh SSH project shows the empty-project banner",
+      not window.empty_project_banner.isHidden())
+grid_model = window.sidebar.image_grid.model
+check("SSH rows start without dimensions or annotated flag",
+      all(not row.get("width") and not row.get("has_annotation")
+          for row in grid_model.images), grid_model.images)
+
+
+class RefreshDinoService:
+    device_description = "CPU"
+
+    def __init__(self):
+        self.paths = []
+
+    def detect(self, image_path, prompts, threshold=0.3,
+               progress_callback=None):
+        self.paths.append(str(image_path))
+        return [{"label": "cat", "score": 0.9, "box": [10, 10, 100, 80]}]
+
+
+refresh_dino = RefreshDinoService()
+_orig_service = window.localGroundingDinoService
+_orig_low = mw_auto.is_low_spec
+window.localGroundingDinoService = (
+    lambda device, low_spec=False: refresh_dino
+)
+mw_auto.is_low_spec = lambda: False
+window._runBackgroundJob = _run_now
+window.runGroundingDINO({
+    "prompts": ["cat"], "threshold": 0.3, "scope": "all",
+    "device": "cpu", "low_spec": False,
+})
+window._runBackgroundJob = _orig_run_job
+window.localGroundingDinoService = _orig_service
+mw_auto.is_low_spec = _orig_low
+app.processEvents()
+
+check("auto-annotate over SSH processed every image",
+      len(refresh_dino.paths) == 2, refresh_dino.paths)
+check("empty-project banner hides once annotations exist",
+      window.empty_project_banner.isHidden())
+check("grid rows pick up backfilled dimensions in place",
+      [row.get("width") for row in grid_model.images] == [320, 320]
+      and [row.get("height") for row in grid_model.images] == [240, 240],
+      grid_model.images)
+check("grid rows pick up the annotated flag in place",
+      [row.get("has_annotation") for row in grid_model.images] == [1, 1],
+      grid_model.images)
+check("grid annotations refreshed without reloading the project",
+      bool(grid_model.annotations.get(f1_id))
+      and bool(grid_model.annotations.get(f2_id)),
+      grid_model.annotations)
+check("grid no longer holds stale thumbnail failures",
+      not (grid_model._thumb_failures & {f1_id, f2_id}),
+      grid_model._thumb_failures)
+
+# A normal prefetch also pushes backfilled dimensions into the grid row.
+dbm.update_image(f1_id, width=None, height=None)
+grid_model.images[0]["width"] = None
+grid_model.images[0]["height"] = None
+window._onThumbnailReady(f1_id, str(refresh_png), 320, 240)
+check("prefetch updates grid row dimensions in place",
+      grid_model.images[0].get("width") == 320
+      and grid_model.images[0].get("height") == 240,
+      grid_model.images[0])
+window._newSshClient = lambda project_id: FakeRemoteClient()
+window.sshClientForProject = lambda project_id: FakeRemoteClient()
+
+# --------------------------- SSH unannotated scope reads saved shapes
+# Both images were processed by the run above (engine_done has both), but
+# deleting one image's shapes must make it unannotated again immediately.
+dbm.delete_annotation(f2_id)
+check("SSH checkpoints still mark both images done",
+      dbm.engine_done_ids(pid_refresh, "grounding_dino")
+      == {f1_id, f2_id},
+      dbm.engine_done_ids(pid_refresh, "grounding_dino"))
+check("SSH unannotated scope reads saved shapes, not checkpoints",
+      window._resolveScopeImageIds(
+          "unannotated", engine="grounding_dino"
+      ) == [f2_id],
+      window._resolveScopeImageIds(
+          "unannotated", engine="grounding_dino"
+      ))
+
+from annotation_engine.services.device import HardwareProfile
+from annotation_engine.ui.dialogs.auto_annotate import AutoAnnotateDialog
+import annotation_engine.ui.dialogs.auto_annotate.grounding_dino_tab as gdino_tab_mod
+import annotation_engine.ui.dialogs.auto_annotate.performance as perf_mod
+
+_real_gdino_profile = gdino_tab_mod.detect_hardware_profile
+_real_gdino_low = gdino_tab_mod.is_low_spec
+_real_perf_profile = perf_mod.detect_hardware_profile
+_real_perf_low = perf_mod.is_low_spec
+gdino_tab_mod.detect_hardware_profile = lambda: HardwareProfile(
+    True, False, 6.0, 16.0, 8,
+)
+gdino_tab_mod.is_low_spec = lambda profile=None: False
+perf_mod.detect_hardware_profile = lambda: HardwareProfile(
+    True, False, 6.0, 16.0, 8,
+)
+perf_mod.is_low_spec = lambda profile=None: False
+try:
+    ssh_dialog = AutoAnnotateDialog(project_id=pid_refresh)
+    app.processEvents()
+    ssh_gdino_idx = ssh_dialog.gdino_scope.findData("unannotated")
+    ssh_yolo_idx = ssh_dialog.yolo_scope.findData("unannotated")
+    check("SSH Grounding DINO count reads saved shapes",
+          ssh_dialog.gdino_scope.itemText(ssh_gdino_idx)
+          == "Unannotated images (1)",
+          ssh_dialog.gdino_scope.itemText(ssh_gdino_idx))
+    check("SSH YOLO count reads saved shapes",
+          ssh_dialog.yolo_scope.itemText(ssh_yolo_idx)
+          == "Unannotated images (1)",
+          ssh_dialog.yolo_scope.itemText(ssh_yolo_idx))
+    dbm.save_annotation(f1_id, {"shapes": []})
+    ssh_dialog.updateScopeCounts()
+    check("SSH unannotated count refreshes after shape removal",
+          ssh_dialog.gdino_scope.itemText(ssh_gdino_idx)
+          == "Unannotated images (2)"
+          and ssh_dialog.yolo_scope.itemText(ssh_yolo_idx)
+          == "Unannotated images (2)",
+          (ssh_dialog.gdino_scope.itemText(ssh_gdino_idx),
+           ssh_dialog.yolo_scope.itemText(ssh_yolo_idx)))
+    ssh_dialog.close()
+finally:
+    gdino_tab_mod.detect_hardware_profile = _real_gdino_profile
+    gdino_tab_mod.is_low_spec = _real_gdino_low
+    perf_mod.detect_hardware_profile = _real_perf_profile
+    perf_mod.is_low_spec = _real_perf_low
 
 window.annotations_dirty = False
 window.close()

@@ -293,19 +293,39 @@ class ExportDialog(QDialog):
         if message:
             self.progress_bar.setFormat(f"{message} (%p%)")
 
-    def finishExport(self, ok: bool, message: str, output_dir: str = ""):
-        """Close out a background export, reporting success or failure."""
+    def finishExport(self, ok: bool, message: str, output_dir: str = "",
+                     details: str = ""):
+        """Close out a background export, reporting success or failure.
+
+        ``details`` is an optional, possibly long, per-image breakdown. It is
+        only shown behind the message box's "Show Details" expander so the main
+        message stays readable.
+        """
         self.progress_bar.setVisible(False)
         self.export_btn.setEnabled(True)
+        if not details:
+            if ok:
+                QMessageBox.information(self, "Export", message)
+                self.accept()
+            else:
+                QMessageBox.critical(self, "Export", message)
+            return
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Export")
+        box.setIcon(
+            QMessageBox.Icon.Information if ok else QMessageBox.Icon.Critical
+        )
+        box.setText(message)
+        box.setDetailedText(details)
+        box.exec()
         if ok:
-            QMessageBox.information(self, "Export", message)
             self.accept()
-        else:
-            QMessageBox.critical(self, "Export", message)
 
     # Backwards-compatible aliases: the SSH path still calls these names.
     def setServerProgress(self, percent: int, message: str = ""):
         self.setProgress(percent, message)
 
-    def finishServerExport(self, ok: bool, message: str, remote_path: str = ""):
-        self.finishExport(ok, message, remote_path)
+    def finishServerExport(self, ok: bool, message: str, remote_path: str = "",
+                           details: str = ""):
+        self.finishExport(ok, message, remote_path, details=details)

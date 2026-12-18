@@ -28,6 +28,7 @@ from annotation_engine.ui.main_window_mixins import (
     SyncMixin, JobsMixin, AutoAnnotateMixin, ExportMixin, ImageActionsMixin,
 )
 from annotation_engine.ui.canvas import AnnotationCanvas
+from annotation_engine.ui.input_monitor import install_input_monitor
 from annotation_engine.utils.encryption import EncryptionManager
 from annotation_engine.services.job_queue import JobQueue
 from annotation_engine.services.mobile_sam import MobileSAMService
@@ -55,6 +56,7 @@ class MainWindow(
     
     def __init__(self):
         super().__init__()
+        self._input_monitor = install_input_monitor()
         
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.resize(1400, 900)
@@ -80,7 +82,6 @@ class MainWindow(
         self._reference_return_image_id: Optional[int] = None
         self._local_grounding_dino: dict = {}
         self._grounding_dino_job: Optional[str] = None
-        self._grounding_dino_mode: Optional[str] = None
         self._prompt_obb_job: Optional[str] = None
         self._ssh_clients: dict = {}
         self._prefetcher: Optional[ThumbnailPrefetcher] = None

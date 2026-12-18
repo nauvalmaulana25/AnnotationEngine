@@ -4,11 +4,15 @@ from typing import List
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QLabel, QPushButton, QComboBox, QTabWidget,
-    QProgressBar, QHBoxLayout, QFrame,
+    QProgressBar, QHBoxLayout, QFrame, QLineEdit, QWidget, QMessageBox,
 )
-from PySide6.QtCore import QSettings, Signal, Slot
+from PySide6.QtCore import QSettings, QThread, Signal, Slot
 from annotation_engine.services.device import (
-    DEVICE_AUTO, describe_device, list_devices,
+    DEVICE_AUTO, DEVICE_REMOTE, describe_device, is_remote_device, list_devices,
+)
+from annotation_engine.services.remote_inference import (
+    REMOTE_TOKEN_SETTING_KEY, REMOTE_URL_SETTING_KEY, RemoteConfig,
+    RemoteConfigError, RemoteInferenceClient, normalize_server_url,
 )
 from annotation_engine.services.keypoint_references import objects_for_prompts
 from annotation_engine.ui.theme import set_role
@@ -24,6 +28,42 @@ from .yoloe_tab import YoloeTabMixin
 from .mobile_sam_tab import MobileSamTabMixin
 from .yolo_tab import YoloTabMixin
 from .keypoints_tab import KeypointsTabMixin
+
+
+# Health probes outlive the dialog when the user closes it mid-request, so the
+# running QThread objects are kept alive here until their finished signal fires.
+_ACTIVE_HEALTH_PROBES = set()
+
+
+class _RemoteHealthProbe(QThread):
+    """Run ``GET /health`` off the UI thread with short, non-retrying timeouts."""
+
+    succeeded = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, config: RemoteConfig, parent=None):
+        super().__init__(parent)
+        self._probe_config = config
+        self.test_url = config.url
+        self.test_token = config.token
+
+    def run(self):
+        client = None
+        try:
+            client = RemoteInferenceClient(self._probe_config)
+            payload = client.health()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        finally:
+            if client is not None:
+                client.close()
+        self.succeeded.emit(payload)
+
+
+def _release_health_probe(probe):
+    _ACTIVE_HEALTH_PROBES.discard(probe)
+    probe.deleteLater()
 
 
 class AutoAnnotateDialog(
@@ -86,6 +126,9 @@ class AutoAnnotateDialog(
         self._yoloe_encoder_present = False
         self._yoloe_reference_ready = False
         self._prompt_obb_running = False
+        self._remote_health_probe = None
+        self._remote_health_info = None
+        self._remote_encryption_cache = None
         
         self.setWindowTitle("Auto Annotate")
         self.setModal(True)
@@ -138,29 +181,289 @@ class AutoAnnotateDialog(
 
 
     def setupDeviceRow(self, layout: QVBoxLayout):
-        """Add the shared device selector used by every tab."""
-        frame = QFrame()
-        row = QHBoxLayout(frame)
-        row.setContentsMargins(0, 4, 0, 4)
-        
+        """Add the shared device selector and the remote connection panel."""
+        container = QFrame()
+        container_layout = QVBoxLayout(container)
+        container_layout.setContentsMargins(0, 4, 0, 4)
+        container_layout.setSpacing(6)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(QLabel("Device:"))
-        
+
         self.device_combo = QComboBox()
         for option in list_devices():
             self.device_combo.addItem(option.label, option.id)
         self.device_combo.setMinimumWidth(260)
         row.addWidget(self.device_combo)
-        
+
         self.device_detail = QLabel("")
         set_role(self.device_detail, "muted")
         row.addWidget(self.device_detail)
         row.addStretch(1)
-        
-        layout.addWidget(frame)
-        
+        container_layout.addLayout(row)
+
+        self.remote_panel = self._buildRemotePanel()
+        container_layout.addWidget(self.remote_panel)
+        layout.addWidget(container)
+
         self.restoreDevicePreference()
+        self._restoreRemoteFields()
         self.device_combo.currentIndexChanged.connect(self._onDeviceChanged)
         self._onDeviceChanged()
+
+    # ------------------------------------------------------------- remote UI
+
+    def _buildRemotePanel(self) -> QWidget:
+        """Build the URL/token/Test Connection row shown in remote mode."""
+        panel = QFrame()
+        grid = QVBoxLayout(panel)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(4)
+
+        url_row = QHBoxLayout()
+        url_row.setContentsMargins(0, 0, 0, 0)
+        url_row.addWidget(QLabel("Server URL:"))
+        self.remote_url_edit = QLineEdit()
+        self.remote_url_edit.setPlaceholderText(
+            "https://your-colab-tunnel.trycloudflare.com"
+        )
+        self.remote_url_edit.editingFinished.connect(self._saveRemoteFields)
+        self.remote_url_edit.textChanged.connect(self._onRemoteFieldsEdited)
+        url_row.addWidget(self.remote_url_edit, 1)
+        grid.addLayout(url_row)
+
+        token_row = QHBoxLayout()
+        token_row.setContentsMargins(0, 0, 0, 0)
+        token_row.addWidget(QLabel("API Token:"))
+        self.remote_token_edit = QLineEdit()
+        self.remote_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.remote_token_edit.setPlaceholderText(
+            "Bearer token printed by the worker notebook"
+        )
+        self.remote_token_edit.editingFinished.connect(self._saveRemoteFields)
+        self.remote_token_edit.textChanged.connect(self._onRemoteFieldsEdited)
+        token_row.addWidget(self.remote_token_edit, 1)
+        self.remote_token_toggle = QPushButton("Show")
+        self.remote_token_toggle.setCheckable(True)
+        self.remote_token_toggle.setToolTip("Show or hide the API token")
+        self.remote_token_toggle.toggled.connect(
+            self._toggleRemoteTokenVisibility
+        )
+        token_row.addWidget(self.remote_token_toggle)
+        grid.addLayout(token_row)
+
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        self.remote_test_btn = QPushButton("Test Connection")
+        self.remote_test_btn.clicked.connect(
+            self._startRemoteConnectionTest
+        )
+        action_row.addWidget(self.remote_test_btn)
+        self.remote_config_status = QLabel("")
+        set_role(self.remote_config_status, "muted")
+        self.remote_config_status.setWordWrap(True)
+        action_row.addWidget(self.remote_config_status, 1)
+        grid.addLayout(action_row)
+
+        panel.setVisible(False)
+        return panel
+
+    def _restoreRemoteFields(self):
+        settings = QSettings()
+        self.remote_url_edit.blockSignals(True)
+        self.remote_url_edit.setText(
+            str(settings.value(REMOTE_URL_SETTING_KEY, "") or "")
+        )
+        self.remote_url_edit.blockSignals(False)
+        token = self._decryptRemoteToken(
+            str(settings.value(REMOTE_TOKEN_SETTING_KEY, "") or "")
+        )
+        self.remote_token_edit.blockSignals(True)
+        self.remote_token_edit.setText(token)
+        self.remote_token_edit.blockSignals(False)
+
+    def _remoteEncryption(self):
+        if self._remote_encryption_cache is not None:
+            return self._remote_encryption_cache
+        parent = self.parent()
+        encryption = getattr(parent, "encryption", None)
+        if encryption is None:
+            from annotation_engine.utils.encryption import EncryptionManager
+
+            encryption = EncryptionManager()
+        self._remote_encryption_cache = encryption
+        return encryption
+
+    def _decryptRemoteToken(self, raw: str) -> str:
+        if not raw:
+            return ""
+        try:
+            return self._remoteEncryption().decrypt(raw)
+        except Exception:
+            return ""
+
+    def _saveRemoteFields(self, *args):
+        """Persist the URL and the encrypted token to QSettings."""
+        if not hasattr(self, "remote_url_edit"):
+            return
+        settings = QSettings()
+        url = self.remote_url_edit.text().strip()
+        settings.setValue(REMOTE_URL_SETTING_KEY, url)
+        token = self.remote_token_edit.text().strip()
+        try:
+            encrypted = (
+                self._remoteEncryption().encrypt(token) if token else ""
+            )
+        except Exception:
+            # Never write a plaintext token if encryption fails.
+            encrypted = ""
+        settings.setValue(REMOTE_TOKEN_SETTING_KEY, encrypted)
+
+    def _toggleRemoteTokenVisibility(self, visible: bool):
+        if visible:
+            self.remote_token_edit.setEchoMode(QLineEdit.EchoMode.Normal)
+            self.remote_token_toggle.setText("Hide")
+        else:
+            self.remote_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+            self.remote_token_toggle.setText("Show")
+
+    def _onRemoteFieldsEdited(self, *args):
+        # Any edit invalidates the previous health result and detaches an
+        # in-flight probe so its late answer cannot overwrite the new fields.
+        if self._remote_health_probe is not None:
+            self._remote_health_probe = None
+            self.remote_test_btn.setEnabled(True)
+        self._remote_health_info = None
+        self._refreshRemotePresentation()
+
+    def _remoteHealthSummary(self, payload: dict) -> str:
+        gpu = str(payload.get("gpu_name") or "Remote GPU")
+        vram = payload.get("vram_gb")
+        try:
+            vram_value = float(vram) if vram is not None else None
+        except (TypeError, ValueError):
+            vram_value = None
+        if vram_value and vram_value > 0:
+            return f"Connected: {gpu} ({vram_value:.1f} GB)"
+        return f"Connected: {gpu}"
+
+    def _refreshRemotePresentation(self):
+        """Update the detail label and URL/token readiness text."""
+        if not hasattr(self, "remote_url_edit"):
+            return
+        remote = is_remote_device(self.selectedDevice())
+        if not remote:
+            self.remote_panel.setVisible(False)
+            self.device_detail.setText(describe_device(self.selectedDevice()))
+            return
+
+        self.remote_panel.setVisible(True)
+        url = self.remote_url_edit.text().strip()
+        token = self.remote_token_edit.text().strip()
+        if self._remote_health_info:
+            self.device_detail.setText(
+                self._remoteHealthSummary(self._remote_health_info)
+            )
+            set_role(self.device_detail, "success")
+        elif not url:
+            self.device_detail.setText("Remote GPU — enter a server URL")
+            set_role(self.device_detail, "warning")
+        else:
+            self.device_detail.setText("Remote GPU (Colab / API)")
+            set_role(self.device_detail, "muted")
+
+        parts = [
+            f"URL: {'set' if url else 'missing'}",
+            f"Token: {'set' if token else 'missing'}",
+        ]
+        self.remote_config_status.setText(" · ".join(parts))
+        if not url:
+            set_role(self.remote_config_status, "warning")
+        elif token:
+            set_role(self.remote_config_status, "muted")
+        else:
+            set_role(self.remote_config_status, "muted")
+
+    def _probeRemoteConfig(self) -> RemoteConfig:
+        """Validate the fields and return a short-timeout probe config."""
+        url = normalize_server_url(self.remote_url_edit.text())
+        token = self.remote_token_edit.text().strip()
+        if "\r" in token or "\n" in token:
+            raise RemoteConfigError("API token must not contain line breaks.")
+        return RemoteConfig(
+            url=url,
+            token=token,
+            connect_timeout=5.0,
+            read_timeout=20.0,
+            write_timeout=10.0,
+            pool_timeout=5.0,
+            max_retries=0,
+            retry_backoff_s=0.0,
+        )
+
+    def _startRemoteConnectionTest(self, *args):
+        """Call ``GET /health`` off the UI thread without blocking the dialog."""
+        if self._remote_health_probe is not None:
+            return
+        try:
+            config = self._probeRemoteConfig()
+        except RemoteConfigError as exc:
+            self._remote_health_info = None
+            self.remote_test_btn.setEnabled(True)
+            self.device_detail.setText(f"Connection failed: {exc}")
+            set_role(self.device_detail, "warning")
+            return
+
+        self._saveRemoteFields()
+        self._remote_health_info = None
+        self.remote_test_btn.setEnabled(False)
+        self.remote_config_status.setText("Testing connection…")
+        set_role(self.remote_config_status, "muted")
+
+        probe = _RemoteHealthProbe(config)
+        self._remote_health_probe = probe
+        _ACTIVE_HEALTH_PROBES.add(probe)
+        probe.succeeded.connect(
+            lambda payload, p=probe: self._onRemoteHealthOk(payload, p)
+        )
+        probe.failed.connect(
+            lambda message, p=probe: self._onRemoteHealthFailed(message, p)
+        )
+        probe.finished.connect(
+            lambda p=probe: _release_health_probe(p)
+        )
+        probe.start()
+
+    def _probeIsCurrent(self, probe) -> bool:
+        try:
+            current_url = normalize_server_url(self.remote_url_edit.text())
+        except RemoteConfigError:
+            current_url = None
+        return (
+            self._remote_health_probe is probe
+            and probe.test_url == current_url
+            and probe.test_token == self.remote_token_edit.text().strip()
+        )
+
+    def _onRemoteHealthOk(self, payload: dict, probe=None):
+        if probe is not None and not self._probeIsCurrent(probe):
+            return
+        self._remote_health_probe = None
+        self._remote_health_info = payload
+        self.remote_test_btn.setEnabled(True)
+        self._refreshRemotePresentation()
+
+    def _onRemoteHealthFailed(self, message: str, probe=None):
+        if probe is not None and not self._probeIsCurrent(probe):
+            return
+        self._remote_health_probe = None
+        self._remote_health_info = None
+        self.remote_test_btn.setEnabled(True)
+        self._refreshRemotePresentation()
+        if is_remote_device(self.selectedDevice()):
+            self.device_detail.setText(f"Connection failed: {message}")
+            set_role(self.device_detail, "warning")
 
     def restoreDevicePreference(self):
         """Select the device saved by a previous session."""
@@ -172,15 +475,73 @@ class AutoAnnotateDialog(
         """The device preference id currently chosen."""
         return self.device_combo.currentData() or DEVICE_AUTO
 
+    def _isRemoteMode(self) -> bool:
+        """Whether the shared device selector currently points at remote GPU."""
+        combo = getattr(self, "device_combo", None)
+        if combo is None:
+            return False
+        return is_remote_device(combo.currentData() or DEVICE_AUTO)
+
+    def _warnRemoteUrlMissing(self, title: str) -> bool:
+        """Show a warning when remote mode has no server URL.
+
+        Returns whether the missing URL blocked the action. Tab run handlers
+        call this before emitting their run signal so a job is never launched
+        with an empty remote endpoint.
+        """
+        if not self._isRemoteMode():
+            return False
+        edit = getattr(self, "remote_url_edit", None)
+        if edit is not None and edit.text().strip():
+            return False
+        QMessageBox.warning(
+            self, title,
+            "Enter the Remote GPU server URL in the shared Device row "
+            "before running.",
+        )
+        return True
+
+    def _refreshDeviceDependentStates(self):
+        """Re-evaluate every tab's readiness after a device-mode switch."""
+        for name in (
+            "refreshGroundingDinoStatus",
+            "refreshModelStatus",
+            "refreshYoloeStatus",
+            "refreshYoloStatus",
+            "_updatePromptObbRunState",
+            "_updateYoloeRunState",
+            "_updateKeypointRunState",
+        ):
+            method = getattr(self, name, None)
+            if callable(method):
+                try:
+                    method()
+                except Exception:
+                    pass
+
     def _onDeviceChanged(self, *args):
-        """Persist the choice and refresh the descriptive label."""
+        """Persist the choice and refresh remote panel + tab readiness."""
         preference = self.selectedDevice()
         QSettings().setValue(DEVICE_SETTING_KEY, preference)
-        self.device_detail.setText(describe_device(preference))
+        self._refreshRemotePresentation()
+        if is_remote_device(preference):
+            set_role(self.device_detail, "muted")
+        self._refreshDeviceDependentStates()
 
     def _payload(self, extra: dict) -> dict:
-        """Attach the shared device choice to a tab's options."""
-        return {**extra, 'device': self.selectedDevice()}
+        """Attach the shared device choice and remote settings to options."""
+        device = self.selectedDevice()
+        payload = {**extra, 'device': device}
+        if is_remote_device(device):
+            self._saveRemoteFields()
+            payload['remote_url'] = self.remote_url_edit.text().strip()
+            payload['remote_token'] = self.remote_token_edit.text().strip()
+        return payload
+
+    def done(self, result):
+        """Persist remote connection fields when the dialog closes."""
+        self._saveRemoteFields()
+        super().done(result)
 
     def _selectedImagesText(self) -> str:
         """Label for the selected-images scope, with the live count."""
@@ -207,6 +568,11 @@ class AutoAnnotateDialog(
         if self.annotated_count is None:
             return "All annotated images"
         return f"All annotated images ({self.annotated_count})"
+
+    def updateScopeCounts(self):
+        """Refresh shape-based scope counts for the tabs that offer them."""
+        self.updateGroundingDinoScopeCount()
+        self.updateYoloScopeCount()
 
     def _refreshReferenceCombos(self):
         """Fill the YOLO-E and keypoint reference lists.

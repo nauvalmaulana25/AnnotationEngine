@@ -17,6 +17,7 @@ BOX_SOURCE_ALL = "all"
 YOLO_SCOPE_CURRENT = "current"
 YOLO_SCOPE_SELECTED = "selected"
 YOLO_SCOPE_ALL = "all"
+YOLO_SCOPE_UNANNOTATED = "unannotated"
 
 # YOLO-E can return masks (its strength) or plain boxes.
 YOLOE_OUTPUT_POLYGON = "polygon"
@@ -34,6 +35,10 @@ REFERENCE_LIST_MAX_HEIGHT = 290
 
 # Settings key holding the last chosen inference device.
 DEVICE_SETTING_KEY = "auto_annotate/device"
+# Last chosen performance preset for Grounding DINO ("standard" / "low_spec").
+GROUNDING_DINO_PERFORMANCE_KEY = "auto_annotate/grounding_dino_performance"
+# Last chosen performance preset for YOLO ("standard" / "low_spec").
+YOLO_PERFORMANCE_KEY = "auto_annotate/yolo_performance"
 # Last chosen image scope for the keypoint tab.
 KEYPOINT_SCOPE_SETTING_KEY = "auto_annotate/keypoint_scope"
 # Ticked reference images, per project, for the keypoint and YOLO-E tabs.

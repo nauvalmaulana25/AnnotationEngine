@@ -103,6 +103,66 @@ crashlog.install_all(logger)
 check("install_all installs the qt handler",
       crashlog._installed_qt_handler is True)
 
+# ------------------------------------------------------- crash dialog (opt-in)
+check("the dialog is not installed by default", crashlog._reporter is None)
+
+crashlog.install_all(logger, show_dialog=True)
+first_reporter = crashlog._reporter
+check("install_all(show_dialog=True) installs the reporter",
+      first_reporter is not None)
+crashlog.install_crash_dialog(logger)
+check("install_crash_dialog is idempotent", crashlog._reporter is first_reporter)
+
+# Capture the box instead of driving a real modal dialog offscreen.
+calls = []
+_orig_show_box = crashlog._show_crash_box
+
+
+def _fake_box(heading, detail):
+    calls.append((heading, detail))
+    return False
+
+
+crashlog._show_crash_box = _fake_box
+try:
+    # A worker-thread crash is queued onto the GUI thread.
+    crashlog._last_dialog_time = 0.0
+    worker2 = threading.Thread(target=_boom, name="ae-dialog-worker")
+    worker2.start()
+    worker2.join()
+    app.processEvents()
+    check("worker-thread crash reaches the dialog",
+          any("thread kaboom" in heading for heading, _ in calls), calls)
+    check("crash detail carries the traceback",
+          any("Traceback" in detail for _, detail in calls), calls)
+
+    # Main-thread dispatch defers through the event loop as well.
+    calls.clear()
+    crashlog._last_dialog_time = 0.0
+    try:
+        raise ValueError("main kaboom")
+    except ValueError:
+        exc_type, exc, tb = sys.exc_info()
+        crashlog._notify_crash(exc_type, exc, tb)
+    app.processEvents()
+    check("main-thread crash reaches the dialog",
+          any("main kaboom" in heading for heading, _ in calls), calls)
+
+    # Shutting down degrades to log-only.
+    calls.clear()
+    crashlog._last_dialog_time = 0.0
+    crashlog._mark_shutting_down()
+    try:
+        raise RuntimeError("quiet kaboom")
+    except RuntimeError:
+        exc_type, exc, tb = sys.exc_info()
+        crashlog._notify_crash(exc_type, exc, tb)
+    app.processEvents()
+    check("shutdown suppresses the crash dialog", calls == [], calls)
+    crashlog._shutting_down = False
+finally:
+    crashlog._show_crash_box = _orig_show_box
+
 print()
 if failures:
     print(f"FINAL_CRASHLOG_FAILED: {failures}")

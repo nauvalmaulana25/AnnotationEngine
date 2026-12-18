@@ -2,12 +2,17 @@
 
 import logging
 import os
+from contextlib import nullcontext
 from typing import Optional, List
 from PySide6.QtWidgets import QMessageBox
 from PySide6.QtCore import QSettings
 from annotation_engine.core.database import (
-    get_project, get_project_images, get_image, update_image, save_annotation,
+    get_project_images, get_image, update_image, save_annotation,
     get_annotation, get_setting, get_project_labels, get_project_annotations,
+    unannotated_image_ids, engine_done_ids, upsert_engine_done,
+    clear_engine_done,
+    create_engine_run, get_resumable_engine_run, update_engine_run,
+    complete_engine_run,
 )
 from annotation_engine.ui.dialogs.auto_annotate import AutoAnnotateDialog
 from annotation_engine.ui.dialogs.convert_to_bbox import (
@@ -16,22 +21,32 @@ from annotation_engine.ui.dialogs.convert_to_bbox import (
 from annotation_engine.ui.canvas import AnnotationCanvas
 from annotation_engine.utils.file_ops import build_labelme_payload
 from annotation_engine.services.mobile_sam import MobileSAMService
-from annotation_engine.services.yolo_service import YOLOService
+from annotation_engine.services.yolo_service import (
+    YOLOService, yolo_engine_key,
+)
 from annotation_engine.services.yoloe_service import YOLOEService
 from annotation_engine.services.keypoint_references import (
     build_reference, is_object_shape, list_reference_candidates,
     materialise_reference, next_group_id, objects_with_keypoints,
     polygon_centroid, shape_bbox, shape_polygon, visual_prompt_specs,
 )
-from annotation_engine.services.grounding_dino import (
-    GroundingDINOSync, LocalGroundingDINOService, grounding_dino_mode,
-)
+from annotation_engine.services.grounding_dino import LocalGroundingDINOService
 from annotation_engine.services.obb_refine import (
     fallback_rectangle_shape, oriented_shape,
 )
 from annotation_engine.services.model_manager import (
     download_mobile_sam, download_yolo_model, ensure_yoloe_text_encoder,
     mobile_sam_status,
+)
+from annotation_engine.services.device import (
+    DEVICE_CPU, gui_idle_thread_count, inference_threads, is_low_spec,
+    is_remote_device, maybe_collect_memory,
+)
+from annotation_engine.services.remote_inference import (
+    REMOTE_TOKEN_SETTING_KEY, REMOTE_URL_SETTING_KEY, RemoteAuthError,
+    RemoteConfig, RemoteConfigError, RemoteGroundingDINOService,
+    RemoteMobileSAMService, RemotePromptObbService, RemoteYOLOEService,
+    normalize_server_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,6 +61,10 @@ class AutoAnnotateMixin:
         if not self.current_project_id:
             QMessageBox.warning(self, "No Project", "Please open a project first.")
             return
+
+        # Pending canvas edits must reach the DB before the dialog computes
+        # its per-scope counts.
+        self._flushAutosave()
         
         selected_images = self.sidebar.getSelectedImageIds()
 
@@ -112,6 +131,56 @@ class AutoAnnotateMixin:
         return [row['name'] for row in get_project_labels(self.current_project_id)]
 
     # ------------------------------------------------------------------
+    # Remote GPU configuration
+    # ------------------------------------------------------------------
+    def _remoteTokenFromSettings(self) -> str:
+        """Decrypt the saved bearer token, or return an empty string."""
+        raw = QSettings().value(REMOTE_TOKEN_SETTING_KEY, "")
+        if not raw:
+            return ""
+        try:
+            encryption = getattr(self, "encryption", None)
+            if encryption is None:
+                from annotation_engine.utils.encryption import EncryptionManager
+
+                encryption = EncryptionManager()
+            return encryption.decrypt(str(raw))
+        except Exception:
+            logger.warning("Could not decrypt remote API token", exc_info=True)
+            return ""
+
+    def _remoteInferenceConfig(self, options: Optional[dict] = None) -> RemoteConfig:
+        """Build connection settings from run options or QSettings."""
+        options = options or {}
+        url = options.get("remote_url")
+        if url is None:
+            url = QSettings().value(REMOTE_URL_SETTING_KEY, "")
+        token = options.get("remote_token")
+        if token is None:
+            token = self._remoteTokenFromSettings()
+        return RemoteConfig(url=str(url or ""), token=str(token or ""))
+
+    def _requireRemoteConfig(
+        self, options: Optional[dict] = None,
+    ) -> Optional[RemoteConfig]:
+        """Validate remote settings before starting a job.
+
+        Shows a warning and returns ``None`` on misconfiguration so callers
+        can stop before creating an engine run or spawning a worker.
+        """
+        try:
+            remote_config = self._remoteInferenceConfig(options)
+            normalize_server_url(remote_config.url)
+            if "\r" in remote_config.token or "\n" in remote_config.token:
+                raise RemoteConfigError(
+                    "API token must not contain line breaks."
+                )
+            return remote_config
+        except RemoteConfigError as exc:
+            QMessageBox.warning(self, "Remote GPU", str(exc))
+            return None
+
+    # ------------------------------------------------------------------
     # Auto-annotate image scope
     # ------------------------------------------------------------------
     def _resolveScopeImageIds(
@@ -119,18 +188,23 @@ class AutoAnnotateMixin:
         scope: str,
         selected_ids=None,
         exclude_ids=(),
+        engine: Optional[str] = None,
     ) -> List[int]:
         """Return the image ids an auto-annotate run should touch.
 
         ``selected_ids`` is the grid selection captured when the dialog
         opened.  Ids outside the current project are ignored, so a stale
-        dialog cannot write into another project.
+        dialog cannot write into another project.  The ``unannotated`` scope
+        returns images whose saved annotation has no shapes; ``engine`` is
+        kept for call compatibility but no longer affects the scope.
         """
         scope = scope or 'current'
         excluded = {int(i) for i in (exclude_ids or [])}
 
         if scope == 'all':
             ids = [img['id'] for img in get_project_images(self.current_project_id)]
+        elif scope == 'unannotated':
+            ids = unannotated_image_ids(self.current_project_id)
         elif scope == 'selected':
             project_ids = {
                 img['id'] for img in get_project_images(self.current_project_id)
@@ -152,23 +226,95 @@ class AutoAnnotateMixin:
             )
         elif scope == 'all':
             QMessageBox.warning(self, engine, "This project has no images.")
+        elif scope == 'unannotated':
+            QMessageBox.warning(
+                self, engine, f"This project has no unannotated images for {engine}."
+            )
         else:
             QMessageBox.warning(
                 self, "No Image", f"Open an image before running {engine}."
             )
 
     # ------------------------------------------------------------------
+    # Worker-side image resolution (shared by every auto-annotate engine)
+    # ------------------------------------------------------------------
+    def _resolveJobTasks(self, tasks, project_id, progress_callback=None):
+        """Attach a readable ``image_path`` to each task on the worker thread.
+
+        Remote (SSH) images are fetched on demand with a dedicated connection,
+        so a batch run no longer depends on the grid having scrolled the image
+        into view. Tasks whose bytes cannot be read are dropped and their
+        filenames returned as ``unavailable``.
+        """
+        resolver = self._remoteImageResolver(project_id)
+        resolved = []
+        unavailable = []
+        total = len(tasks)
+        remote = bool(getattr(resolver, 'remote', False))
+        try:
+            for index, task in enumerate(tasks):
+                filename = task.get('filename') or str(task.get('image_id'))
+                if remote and progress_callback is not None:
+                    progress_callback(
+                        0, f"Preparing {filename} ({index + 1}/{total})…"
+                    )
+                try:
+                    path = resolver(task.get('image'))
+                except Exception as exc:
+                    logger.warning(
+                        "Could not resolve image %s: %s", filename, exc
+                    )
+                    path = None
+                if not path:
+                    unavailable.append(filename)
+                    continue
+                task['image_path'] = path
+                resolved.append(task)
+        finally:
+            close = getattr(resolver, 'close', None)
+            if close is not None:
+                close()
+        return resolved, unavailable
+
+    def _reportUnavailableImages(self, engine: str, result: dict):
+        """Append a short skip/failure note to the status bar message."""
+        unavailable = list(result.get('unavailable') or [])
+        failed = list(result.get('failed') or [])
+        if not unavailable and not failed:
+            return
+        parts = []
+        if unavailable:
+            parts.append(f"{len(unavailable)} image(s) could not be read")
+        if failed:
+            parts.append(f"{len(failed)} image(s) failed")
+        names = unavailable + failed
+        shown = ", ".join(str(name) for name in names[:3])
+        if len(names) > 3:
+            shown += ", …"
+        note = f"{engine}: " + ", ".join(parts) + f" ({shown})"
+        current = self.status_bar.currentMessage() if self.status_bar else ""
+        self.status_bar.showMessage(
+            f"{current}; {note}" if current else note, 10000
+        )
+
+    # ------------------------------------------------------------------
     # MobileSAM
     # ------------------------------------------------------------------
-    def mobileSamService(self, device: str = None) -> MobileSAMService:
+    def mobileSamService(
+        self, device: str = None, remote_config=None,
+    ):
         """Return the shared MobileSAM service, creating it on first use.
 
         A changed device preference replaces the service, since the device is
-        resolved once at construction.
+        resolved once at construction. Remote adapters are not cached: the
+        worker owns one client per job and closes it when finished.
         """
         from annotation_engine.services.device import DEVICE_AUTO
 
         wanted = device or DEVICE_AUTO
+        if is_remote_device(wanted):
+            config = remote_config or self._remoteInferenceConfig()
+            return RemoteMobileSAMService(config)
         if (
             self._mobile_sam is None
             or getattr(self._mobile_sam, "device_preference", None) != wanted
@@ -208,6 +354,7 @@ class AutoAnnotateMixin:
         """Segment boxes with MobileSAM, in the background."""
         if not self.current_project_id:
             return
+        project_id = self.current_project_id
 
         label = options.get('label')
         labels = options.get('labels')
@@ -218,6 +365,12 @@ class AutoAnnotateMixin:
         source = options.get('source') or 'existing'
         device = options.get('device') or 'auto'
         remove_boxes = bool(options.get('remove_boxes'))
+        remote = is_remote_device(device)
+        remote_config = None
+        if remote:
+            remote_config = self._requireRemoteConfig(options)
+            if remote_config is None:
+                return
 
         if source == 'existing':
             if not self.current_image_id:
@@ -250,14 +403,6 @@ class AutoAnnotateMixin:
             image = get_image(image_id)
             if not image:
                 continue
-            project = get_project(self.current_project_id)
-            if not project:
-                return
-            image_path = self._resolveImagePath(image, project)
-            if not image_path:
-                skipped += 1
-                continue
-
             annotation = get_annotation(image_id)
             shapes = annotation['data'].get('shapes', []) if annotation else []
             matched = [
@@ -279,7 +424,8 @@ class AutoAnnotateMixin:
                 continue
             tasks.append({
                 'image_id': image_id,
-                'image_path': image_path,
+                'filename': image.get('filename') or str(image_id),
+                'image': image,
                 'prompts': prompts,
                 'shapes': shapes,
             })
@@ -298,33 +444,66 @@ class AutoAnnotateMixin:
         fallback_label = labels[0] if len(labels) == 1 else None
 
         def worker(progress_callback=None):
-            service = self.mobileSamService(device)
+            resolved, unavailable = self._resolveJobTasks(
+                tasks, project_id, progress_callback
+            )
+            if not resolved:
+                return {
+                    'results': {},
+                    'label': fallback_label,
+                    'tasks': [],
+                    'device': '',
+                    'skipped_boxes': [],
+                    'unavailable': unavailable,
+                    'failed': [],
+                }
+            service = (
+                self.mobileSamService(device, remote_config=remote_config)
+                if remote else self.mobileSamService(device)
+            )
             results = {}
             skipped_boxes = []
-            total = len(tasks)
-            for index, task in enumerate(tasks):
-                def report(percent, message, _i=index):
-                    overall = int(((_i + percent / 100) / total) * 100)
-                    progress_callback(overall, message)
+            failed = []
+            total = len(resolved)
+            try:
+                for index, task in enumerate(resolved):
+                    def report(percent, message, _i=index):
+                        overall = int(((_i + percent / 100) / total) * 100)
+                        progress_callback(overall, message)
 
-                # Each mask keeps the label of the box that prompted it, so an
-                # all-labels run still produces per-class shapes.
-                entries = service.segment_labeled(
-                    task['image_path'],
-                    [prompt['box'] for prompt in task['prompts']],
-                    [prompt['label'] for prompt in task['prompts']],
-                    report,
-                    min_score=min_score,
-                )
-                results[task['image_id']] = entries
-                for missing in getattr(service, 'last_skipped_labels', []):
-                    skipped_boxes.append((task['image_id'], missing))
+                    # Each mask keeps the label of the box that prompted it, so
+                    # an all-labels run still produces per-class shapes.
+                    try:
+                        entries = service.segment_labeled(
+                            task['image_path'],
+                            [prompt['box'] for prompt in task['prompts']],
+                            [prompt['label'] for prompt in task['prompts']],
+                            report,
+                            min_score=min_score,
+                        )
+                    except (InterruptedError, RemoteAuthError, RemoteConfigError):
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "MobileSAM failed on image %s: %s",
+                            task['filename'], exc,
+                        )
+                        failed.append(task['filename'])
+                        continue
+                    results[task['image_id']] = entries
+                    for missing in getattr(service, 'last_skipped_labels', []):
+                        skipped_boxes.append((task['image_id'], missing))
+            finally:
+                if remote:
+                    service.unload()
             return {
                 'results': results,
                 'label': fallback_label,
-                'tasks': tasks,
+                'tasks': resolved,
                 'device': service.device_description,
                 'skipped_boxes': skipped_boxes,
+                'unavailable': unavailable,
+                'failed': failed,
             }
 
         def on_done(result: dict):
@@ -340,6 +519,7 @@ class AutoAnnotateMixin:
                     f"MobileSAM finished; {skipped} image(s) had no matching boxes",
                     4000,
                 )
+            self._reportUnavailableImages("MobileSAM", result)
 
         def on_error(message: str):
             QMessageBox.critical(
@@ -522,11 +702,25 @@ class AutoAnnotateMixin:
 
     def _saveShapesForImage(self, image: dict, shapes: List[dict]):
         """Persist shapes for an image that is not currently open."""
+        width = image.get('width')
+        height = image.get('height')
+        if not width or not height:
+            # Resolvers backfill dimensions in the database, not in an
+            # already-built task dict.
+            fresh = get_image(image['id'])
+            if fresh:
+                image = {
+                    **image,
+                    'width': fresh.get('width'),
+                    'height': fresh.get('height'),
+                }
+                width = image.get('width')
+                height = image.get('height')
         payload = build_labelme_payload(
             shapes=shapes,
             image_path=self._labelImagePath(image),
-            image_width=image['width'] or 0,
-            image_height=image['height'] or 0,
+            image_width=width or 0,
+            image_height=height or 0,
         )
         save_annotation(image['id'], payload)
         update_image(image['id'], has_annotation=1)
@@ -853,6 +1047,11 @@ class AutoAnnotateMixin:
         from annotation_engine.services.device import DEVICE_AUTO
 
         wanted = device or DEVICE_AUTO
+        if is_remote_device(wanted):
+            raise RemoteConfigError(
+                "Remote GPU is not supported for custom YOLO yet "
+                "(Phase 2); use a local device."
+            )
         key = (str(model_path), wanted)
         service = self._yolo_services.get(key)
         if service is None:
@@ -866,6 +1065,16 @@ class AutoAnnotateMixin:
         if not model_path:
             return
         device = options.get('device') or 'auto'
+        if is_remote_device(device):
+            QMessageBox.warning(
+                self, "YOLO",
+                "Remote GPU is not supported for custom YOLO yet "
+                "(Phase 2); choose a local device.",
+            )
+            return
+        if is_low_spec() and not is_remote_device(device):
+            # Match the device a low-spec run will use.
+            device = DEVICE_CPU
         dialog = self._auto_annotate_dialog
 
         def worker(progress_callback=None):
@@ -929,9 +1138,18 @@ class AutoAnnotateMixin:
         )
 
     def runYolo(self, options: dict):
-        """Run YOLO inference over the chosen images in the background."""
+        """Run YOLO with per-image write-back and resumable checkpoints.
+
+        The low-spec preset shrinks the input to 416 px and caps detections at
+        100, caps CPU threads and releases the model after the run; on a machine
+        the hardware profile flags as low-spec the device is forced to CPU.
+        Every finished non-open image is written immediately, so an interrupted
+        run keeps its progress and can resume from the remaining images.
+        """
         if not self.current_project_id:
             return
+        project_id = self.current_project_id
+        run_engine = "yolo"
 
         model_path = options.get('model_path')
         if not model_path:
@@ -944,57 +1162,266 @@ class AutoAnnotateMixin:
 
         conf = float(options.get('conf') or 0.25)
         iou = float(options.get('iou') or 0.45)
+        low_spec = bool(options.get('low_spec'))
         device = options.get('device') or 'auto'
         scope = options.get('scope') or 'current'
+        resume = bool(options.get('resume'))
 
-        image_ids = self._resolveScopeImageIds(
-            scope, options.get('image_ids')
-        )
-        if not image_ids:
-            self._warnEmptyScope(scope, "YOLO")
+        run_id = None
+        image_order: List[int] = []
+        scope_kind = scope
+
+        if resume:
+            run_record = get_resumable_engine_run(project_id, run_engine)
+            if run_record:
+                run_id = run_record['id']
+                config = run_record.get('config') or {}
+                model_path = config.get('model_path') or model_path
+                labels = [
+                    name for name in (config.get('labels') or []) if name
+                ]
+                conf = float(config.get('conf') or 0.25)
+                iou = float(config.get('iou') or 0.45)
+                low_spec = bool(config.get('low_spec'))
+                device = config.get('device') or 'auto'
+                scope_kind = config.get('scope_kind') or 'unannotated'
+                image_order = [
+                    int(i) for i in run_record.get('image_order') or []
+                ]
+            else:
+                resume = False
+        if not model_path or not labels:
+            return
+        if is_remote_device(device):
+            QMessageBox.warning(
+                self, "YOLO",
+                "Remote GPU is not supported for custom YOLO yet "
+                "(Phase 2); choose a local device.",
+            )
+            return
+        if resume and not os.path.isfile(model_path):
+            QMessageBox.warning(
+                self, "YOLO",
+                "The checkpoint used by the interrupted run is missing.\n"
+                "Download it again or start over.",
+            )
             return
 
-        # Persist in-flight edits first: shapes are appended to saved data.
+        if is_low_spec() and not is_remote_device(device):
+            # Safety: a weak machine stays on CPU regardless of saved settings.
+            device = DEVICE_CPU
+            low_spec = True
+
+        # Persist pending edits before scope resolution and background writes.
         self._flushAutosave()
+
+        done_key = yolo_engine_key(model_path)
+
+        if resume:
+            done = engine_done_ids(project_id, done_key)
+            image_ids = [i for i in image_order if i not in done]
+        else:
+            image_ids = self._resolveScopeImageIds(
+                scope, options.get('image_ids'), engine=done_key,
+            )
+            image_order = list(image_ids)
+
+        if not image_ids:
+            if resume and run_id is not None:
+                update_engine_run(run_id, 'completed')
+                self.status_bar.showMessage(
+                    "YOLO: no unannotated images remain.", 5000
+                )
+                return
+            self._warnEmptyScope(scope, "YOLO")
+            return
 
         tasks = []
         for image_id in image_ids:
             image = get_image(image_id)
             if not image:
                 continue
-            project = get_project(self.current_project_id)
-            if not project:
-                return
-            image_path = self._resolveImagePath(image, project)
-            if not image_path:
-                # Bytes are missing (a failed move or a deleted file): skip it
-                # rather than handing a model an empty path.
-                continue
             tasks.append({
                 'image_id': image_id,
-                'image_path': image_path,
+                'filename': image.get('filename') or str(image_id),
+                'image': image,
             })
-
         if not tasks:
+            self._warnEmptyScope(scope, "YOLO")
             return
 
+        if run_id is None:
+            run_id = create_engine_run(project_id, run_engine, {
+                'model_path': model_path,
+                'labels': labels,
+                'conf': conf,
+                'iou': iou,
+                'low_spec': low_spec,
+                'device': device,
+                'scope_kind': scope_kind,
+            }, image_order)
+
+        current_ids = set(image_ids)
+        open_image_id = (
+            self.current_image_id
+            if self.current_image_id in current_ids else None
+        )
+
         def worker(progress_callback=None):
-            service = self.yoloService(model_path, device)
-            results = {}
+            current_shapes = []
+            failed: List[str] = []
+            unavailable: List[str] = []
+            others_changed = False
             total = len(tasks)
-            for index, task in enumerate(tasks):
-                def report(percent, message, _i=index):
-                    overall = int(((_i + percent / 100) / total) * 100)
-                    progress_callback(overall, message)
-                results[task['image_id']] = service.predict(
-                    task['image_path'], labels, conf, iou, report
-                )
-            return {'results': results, 'device': service.device_description}
+            resolver = self._remoteImageResolver(project_id)
+            remote = bool(getattr(resolver, 'remote', False))
+            try:
+                with inference_threads(low_spec):
+                    service = self.yoloService(model_path, device)
+                    try:
+                        if progress_callback is not None:
+                            def load_report(percent, message):
+                                progress_callback(
+                                    int(percent * 0.05), message
+                                )
+                        else:
+                            load_report = None
+                        # Fail fast on a missing/broken checkpoint instead of
+                        # recording every image as failed.
+                        service.load(load_report)
+                        for i, task in enumerate(tasks):
+                            def report(percent, message, _i=i):
+                                overall = int(
+                                    ((_i + percent / 100) / total) * 100
+                                )
+                                if progress_callback is not None:
+                                    progress_callback(overall, message)
+
+                            filename = task['filename']
+                            if remote:
+                                report(
+                                    0,
+                                    f"Preparing {filename} "
+                                    f"({i + 1}/{total})…",
+                                )
+                            try:
+                                path = resolver(task.get('image'))
+                            except Exception as exc:
+                                logger.warning(
+                                    "Could not resolve image %s: %s",
+                                    filename, exc,
+                                )
+                                path = None
+                            if not path:
+                                unavailable.append(filename)
+                                continue
+
+                            try:
+                                shapes = service.predict(
+                                    path, labels, conf, iou, report,
+                                    low_spec=low_spec,
+                                )
+                            except (InterruptedError, RemoteAuthError, RemoteConfigError):
+                                raise
+                            except Exception as exc:
+                                logger.warning(
+                                    "YOLO failed on image %s: %s",
+                                    filename, exc,
+                                )
+                                failed.append(filename)
+                                continue
+
+                            image = get_image(task['image_id'])
+                            if image is None:
+                                continue
+                            if task['image_id'] == open_image_id:
+                                current_shapes = shapes
+                            else:
+                                if shapes:
+                                    annotation = get_annotation(
+                                        task['image_id']
+                                    )
+                                    existing = (
+                                        annotation['data'].get('shapes', [])
+                                        if annotation else []
+                                    )
+                                    self._saveShapesForImage(
+                                        image, list(existing) + shapes,
+                                    )
+                                    others_changed = True
+                                upsert_engine_done(
+                                    project_id, done_key,
+                                    task['image_id'],
+                                )
+                    finally:
+                        if low_spec:
+                            service.unload()
+            finally:
+                close = getattr(resolver, 'close', None)
+                if close is not None:
+                    close()
+            return {
+                'run_id': run_id,
+                'done_key': done_key,
+                'current_shapes': current_shapes,
+                'open_image_id': open_image_id,
+                'others_changed': others_changed,
+                'failed': failed,
+                'unavailable': unavailable,
+                'low_spec': low_spec,
+            }
 
         def on_done(result: dict):
-            self._applyYoloResult(result)
+            done_key = result.get('done_key') or yolo_engine_key(model_path)
+            open_id = result.get('open_image_id')
+            shapes = result.get('current_shapes') or []
+            applied_to_db = False
+            if open_id is not None and get_image(open_id) is not None:
+                if shapes:
+                    if self.current_image_id == open_id:
+                        self._applyYoloCurrent(shapes)
+                    else:
+                        # The user closed the dialog and moved to another
+                        # image while the job finished.
+                        image = get_image(open_id)
+                        annotation = get_annotation(open_id)
+                        existing = (
+                            annotation['data'].get('shapes', [])
+                            if annotation else []
+                        )
+                        self._saveShapesForImage(
+                            image, list(existing) + shapes,
+                        )
+                        applied_to_db = True
+                upsert_engine_done(project_id, done_key, open_id)
+            if result.get('others_changed') or applied_to_db:
+                self._syncGridAnnotations()
+            rid = result.get('run_id')
+            if rid is not None:
+                complete_engine_run(rid)
+            done_count = len(engine_done_ids(project_id, done_key))
+            suffix = " (low-spec)" if result.get('low_spec') else ""
+            self.status_bar.showMessage(
+                f"YOLO: {done_count} image(s) annotated{suffix}", 8000
+            )
+            self._reportUnavailableImages("YOLO", result)
+            dialog = self._auto_annotate_dialog
+            if dialog is not None and hasattr(dialog, "updateScopeCounts"):
+                dialog.updateScopeCounts()
 
         def on_error(message: str):
+            if self.current_project_id == project_id:
+                self._syncGridAnnotations()
+            dialog = self._auto_annotate_dialog
+            if dialog is not None and hasattr(dialog, "updateScopeCounts"):
+                dialog.updateScopeCounts()
+            if message == "Job cancelled":
+                self.status_bar.showMessage(
+                    "YOLO interrupted — progress saved; resume from the "
+                    "dialog.",
+                    10000,
+                )
+                return
             QMessageBox.critical(
                 self, "YOLO Failed", f"Inference failed:\n{message}"
             )
@@ -1005,16 +1432,29 @@ class AutoAnnotateMixin:
 
     def _applyYoloResult(self, result: dict):
         """Add YOLO shapes; undoable on the current image, else a write."""
-        self._applyGeneratedShapes(result, "YOLO")
+        engine = "YOLO (low-spec)" if result.get('low_spec') else "YOLO"
+        self._applyGeneratedShapes(result, engine)
+
+    def _applyYoloCurrent(self, shapes):
+        """Apply the open image's detections through the canvas (undoable)."""
+        if not shapes:
+            return
+        self.canvas.appendShapes(shapes)
+        self.saveAnnotation(silent=True)
 
     # ------------------------------------------------------------------
     # YOLO-E
     # ------------------------------------------------------------------
-    def yoloeService(self, model_path: str, device: str = None) -> YOLOEService:
+    def yoloeService(
+        self, model_path: str, device: str = None, remote_config=None,
+    ) -> YOLOEService:
         """Return the YOLO-E service for a model path + device, cached."""
         from annotation_engine.services.device import DEVICE_AUTO
 
         wanted = device or DEVICE_AUTO
+        if is_remote_device(wanted):
+            config = remote_config or self._remoteInferenceConfig()
+            return RemoteYOLOEService(config, model_path)
         key = (model_path, wanted)
         service = self._yoloe_services.get(key)
         if service is None:
@@ -1026,6 +1466,7 @@ class AutoAnnotateMixin:
         """Run YOLO-E open-vocabulary segmentation in the background."""
         if not self.current_project_id:
             return
+        project_id = self.current_project_id
 
         model_path = options.get('model_path')
         if not model_path:
@@ -1073,6 +1514,19 @@ class AutoAnnotateMixin:
         output = options.get('output') or 'polygon'
         device = options.get('device') or 'auto'
         scope = options.get('scope') or 'current'
+        remote = is_remote_device(device)
+        remote_config = None
+        if remote:
+            if mode == 'visual':
+                QMessageBox.warning(
+                    self, "YOLO-E",
+                    "Remote GPU supports YOLO-E text prompts only in "
+                    "Phase 1; use text prompts or a local device.",
+                )
+                return
+            remote_config = self._requireRemoteConfig(options)
+            if remote_config is None:
+                return
 
         image_ids = self._resolveScopeImageIds(
             scope, options.get('image_ids')
@@ -1086,56 +1540,79 @@ class AutoAnnotateMixin:
             image = get_image(image_id)
             if not image:
                 continue
-            project = get_project(self.current_project_id)
-            if not project:
-                return
-            image_path = self._resolveImagePath(image, project)
-            if not image_path:
-                # Bytes are missing (a failed move or a deleted file): skip it
-                # rather than handing a model an empty path.
-                continue
             tasks.append({
                 'image_id': image_id,
-                'image_path': image_path,
+                'filename': image.get('filename') or str(image_id),
+                'image': image,
             })
         if not tasks:
             return
 
         def worker(progress_callback=None):
-            service = self.yoloeService(model_path, device)
-            # Prompts and the encoder are prepared once; every image reuses
-            # the cached prompt embeddings.
-            if mode == 'visual':
-                service.prepare_visual(
-                    visual_specs,
-                    lambda percent, message: progress_callback(
-                        int(percent * 0.15), message
-                    ),
+            resolved, unavailable = self._resolveJobTasks(
+                tasks, project_id, progress_callback
+            )
+            if not resolved:
+                return {
+                    'results': {}, 'device': '', 'output': output,
+                    'unavailable': unavailable, 'failed': [],
+                }
+            service = (
+                self.yoloeService(
+                    model_path, device, remote_config=remote_config,
                 )
-            else:
-                service.prepare(
-                    prompts,
-                    lambda percent, message: progress_callback(
-                        int(percent * 0.15), message
-                    ),
-                )
-            results = {}
-            total = len(tasks)
-            for index, task in enumerate(tasks):
-                def report(percent, message, _i=index):
-                    overall = int(((_i + percent / 100) / total) * 100)
-                    progress_callback(15 + int(overall * 0.85), message)
-                results[task['image_id']] = service.predict(
-                    task['image_path'], None, conf, iou, output, report
-                )
+                if remote else self.yoloeService(model_path, device)
+            )
+            try:
+                # Prompts and the encoder are prepared once; every image reuses
+                # the cached prompt embeddings.
+                if mode == 'visual':
+                    service.prepare_visual(
+                        visual_specs,
+                        lambda percent, message: progress_callback(
+                            int(percent * 0.15), message
+                        ),
+                    )
+                else:
+                    service.prepare(
+                        prompts,
+                        lambda percent, message: progress_callback(
+                            int(percent * 0.15), message
+                        ),
+                    )
+                results = {}
+                failed = []
+                total = len(resolved)
+                for index, task in enumerate(resolved):
+                    def report(percent, message, _i=index):
+                        overall = int(((_i + percent / 100) / total) * 100)
+                        progress_callback(15 + int(overall * 0.85), message)
+                    try:
+                        results[task['image_id']] = service.predict(
+                            task['image_path'], None, conf, iou, output, report
+                        )
+                    except (InterruptedError, RemoteAuthError, RemoteConfigError):
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "YOLO-E failed on image %s: %s",
+                            task['filename'], exc,
+                        )
+                        failed.append(task['filename'])
+            finally:
+                if remote:
+                    service.unload()
             return {
                 'results': results,
                 'device': service.device_description,
                 'output': output,
+                'unavailable': unavailable,
+                'failed': failed,
             }
 
         def on_done(result: dict):
             self._applyYoloeResult(result)
+            self._reportUnavailableImages("YOLO-E", result)
 
         def on_error(message: str):
             QMessageBox.critical(
@@ -1160,6 +1637,11 @@ class AutoAnnotateMixin:
         from annotation_engine.services.dinov2 import DINOv2KeypointService
 
         wanted = device or DEVICE_AUTO
+        if is_remote_device(wanted):
+            raise RemoteConfigError(
+                "Remote GPU is not supported for DINOv2 keypoints yet "
+                "(Phase 2); use a local device."
+            )
         service = self._dinov2_services.get(wanted)
         if service is None:
             service = DINOv2KeypointService(device=wanted)
@@ -1182,6 +1664,7 @@ class AutoAnnotateMixin:
         """Run the two-stage keypoint pipeline in the background."""
         if not self.current_project_id:
             return
+        project_id = self.current_project_id
 
         localizer = options.get('localizer') or 'text'
         method = options.get('method') or 'dinov2'
@@ -1200,6 +1683,13 @@ class AutoAnnotateMixin:
         ).strip() or 'centroid'
         device = options.get('device') or 'auto'
         scope = options.get('scope') or 'all'
+        if is_remote_device(device):
+            QMessageBox.warning(
+                self, "Keypoints",
+                "Remote GPU is not supported for keypoints yet (Phase 2); "
+                "choose a local device.",
+            )
+            return
         # ``None`` lets the matcher detect left/right label pairs itself; an
         # empty list turns the pairing off.
         keypoint_pairs = (
@@ -1297,20 +1787,14 @@ class AutoAnnotateMixin:
             return
 
         tasks = []
-        project = get_project(self.current_project_id)
-        if not project:
-            return
         for image_id in image_ids:
             image = get_image(image_id)
             if not image:
                 continue
-            image_path = self._resolveImagePath(image, project)
-            if not image_path:
-                continue
             task = {
                 'image_id': image_id,
                 'filename': image.get('filename') or str(image_id),
-                'image_path': image_path,
+                'image': image,
             }
             if localizer == 'existing':
                 annotation = get_annotation(image_id)
@@ -1346,9 +1830,14 @@ class AutoAnnotateMixin:
                 return
 
         def worker(progress_callback=None):
+            resolved, unavailable = self._resolveJobTasks(
+                tasks, project_id, progress_callback
+            )
+            tasks[:] = resolved
+
             service = None
             prepare_end = 0
-            if localizer in ('text', 'visual'):
+            if tasks and localizer in ('text', 'visual'):
                 prepare_end = 20
                 service = self.yoloeService(model_path, device)
 
@@ -1362,7 +1851,7 @@ class AutoAnnotateMixin:
 
             dinov2 = (
                 self.dinov2Service(device)
-                if method in ('dinov2', 'both') else None
+                if tasks and method in ('dinov2', 'both') else None
             )
 
             errors = []
@@ -1551,6 +2040,7 @@ class AutoAnnotateMixin:
                 'results': results,
                 'empty_images': empty_images,
                 'errors': errors,
+                'unavailable': unavailable,
                 'task_count': len(tasks),
                 'reference_count': len(references),
                 'reference_names': [
@@ -1688,7 +2178,11 @@ class AutoAnnotateMixin:
         # After navigation: loadImage writes its own status line.
         self.status_bar.showMessage(message, 15000)
 
-        errors = result.get('errors') or []
+        errors = list(result.get('errors') or [])
+        errors.extend(
+            {'filename': name, 'message': 'could not be read'}
+            for name in (result.get('unavailable') or [])
+        )
         if errors:
             # The dialog is closed by now, so the main window is the parent.
             QMessageBox.warning(
@@ -1733,6 +2227,7 @@ class AutoAnnotateMixin:
         prefix = f"Keypoints ({mode})" if mode else "Keypoints"
         empty = result.get('empty_images') or []
         errors = result.get('errors') or []
+        unavailable = result.get('unavailable') or []
         processed = len(result.get('results') or {})
         without_objects = result.get('images_without_objects') or []
         detail = []
@@ -1746,6 +2241,8 @@ class AutoAnnotateMixin:
             detail.append(f"{len(without_objects)} without objects")
         if errors:
             detail.append(f"{len(errors)} failed")
+        if unavailable:
+            detail.append(f"{len(unavailable)} unavailable")
         summary = f" ({', '.join(detail)})" if detail else ""
 
         if added_points or grouped_objects:
@@ -1773,6 +2270,7 @@ class AutoAnnotateMixin:
         objects_found = int(result.get('objects_found') or 0)
         empty = result.get('empty_images') or []
         errors = result.get('errors') or []
+        unavailable = result.get('unavailable') or []
 
         if empty and objects_found:
             lines.append(
@@ -1783,6 +2281,12 @@ class AutoAnnotateMixin:
             lines.append(f"No object localized in: {len(empty)} image(s)")
         if errors:
             lines.append(f"Errors: {len(errors)} (see the log for details)")
+        if unavailable:
+            lines.append(
+                f"Could not read {len(unavailable)} image(s): "
+                + ", ".join(str(name) for name in unavailable[:5])
+                + (" …" if len(unavailable) > 5 else "")
+            )
 
         collapsed = int(result.get('pair_collapsed') or 0)
         if collapsed:
@@ -2065,106 +2569,278 @@ class AutoAnnotateMixin:
         encrypted = get_setting('hf_api_key_encrypted', '') or ''
         return self.encryption.decrypt(encrypted) if encrypted else ''
 
-    def groundingDinoMode(self) -> str:
-        if self._grounding_dino_mode is None:
-            self._grounding_dino_mode = grounding_dino_mode()
-        return self._grounding_dino_mode
-
-    def localGroundingDinoService(self, device: str = None):
+    def localGroundingDinoService(
+        self, device: str = None, low_spec: bool = False, remote_config=None,
+    ):
+        """Return the shared Grounding DINO service for a (device, preset)."""
         from annotation_engine.services.device import DEVICE_AUTO
 
-        key = device or DEVICE_AUTO
+        wanted = device or DEVICE_AUTO
+        if is_remote_device(wanted):
+            config = remote_config or self._remoteInferenceConfig()
+            return RemoteGroundingDINOService(config)
+        key = (wanted, bool(low_spec))
         service = self._local_grounding_dino.get(key)
         if service is None:
-            service = LocalGroundingDINOService(device=key)
+            service = LocalGroundingDINOService(
+                device=wanted, low_spec=bool(low_spec), token=self._hfApiKey(),
+            )
             self._local_grounding_dino[key] = service
         return service
 
     def runGroundingDINO(self, options: dict):
-        """Run Grounding DINO (local GPU or HF cloud) in the background."""
+        """Run Grounding DINO locally or on the remote worker with resume.
+
+        The low-spec preset shrinks input resolution and caps CPU threads; on
+        a machine the hardware profile flags as low-spec the device is forced
+        to CPU as a safety measure, unless the user explicitly chose remote.
+        Every finished image is written immediately, so an interrupted run
+        keeps its progress and can be resumed from the remaining unannotated
+        images.
+        """
         if not self.current_project_id:
             return
+        project_id = self.current_project_id
+        engine = "grounding_dino"
+
         prompts = [p for p in (options.get('prompts') or []) if p]
         if not prompts:
             return
         threshold = float(options.get('threshold') or 0.3)
+        low_spec = bool(options.get('low_spec'))
         device = options.get('device') or 'auto'
         scope = options.get('scope') or 'current'
-        mode = options.get('mode') or self.groundingDinoMode()
+        resume = bool(options.get('resume'))
 
-        api_key = ''
-        if mode == 'cloud':
-            api_key = self._hfApiKey()
-            if not api_key:
-                QMessageBox.warning(
-                    self, "Grounding DINO",
-                    "Cloud mode requires a Hugging Face API key.\n"
-                    "Set it in Settings → API Keys.",
-                )
-                return
-            scope = 'current'  # cloud processes one image at a time
+        run_id = None
+        image_order: List[int] = []
+        scope_kind = scope
 
-        image_ids = self._resolveScopeImageIds(
-            scope, options.get('image_ids')
-        )
-        if not image_ids:
-            self._warnEmptyScope(scope, "Grounding DINO")
+        if resume:
+            run_record = get_resumable_engine_run(project_id, engine)
+            if run_record:
+                run_id = run_record['id']
+                config = run_record.get('config') or {}
+                prompts = [p for p in (config.get('prompts') or []) if p]
+                threshold = float(config.get('threshold') or 0.3)
+                low_spec = bool(config.get('low_spec'))
+                device = config.get('device') or 'auto'
+                scope_kind = config.get('scope_kind') or 'unannotated'
+                image_order = [int(i) for i in run_record.get('image_order') or []]
+            else:
+                resume = False
+        if not prompts:
             return
 
+        remote = is_remote_device(device)
+        remote_config = None
+        if remote:
+            remote_config = self._requireRemoteConfig(options)
+            if remote_config is None:
+                return
+            # The remote GPU worker uses its own preset; local CPU tuning is
+            # meaningless and must not be recorded as a low-spec run.
+            low_spec = False
+
+        if is_low_spec() and not remote:
+            # Safety: a weak machine stays on CPU regardless of saved settings.
+            device = DEVICE_CPU
+            low_spec = True
+
+        # Persist pending edits before scope resolution and background writes.
         self._flushAutosave()
+
+        if resume:
+            done = engine_done_ids(project_id, engine)
+            image_ids = [i for i in image_order if i not in done]
+        else:
+            image_ids = self._resolveScopeImageIds(
+                scope, options.get('image_ids'), engine=engine,
+            )
+            image_order = list(image_ids)
+
+        if not image_ids:
+            if resume and run_id is not None:
+                update_engine_run(run_id, 'completed')
+                self.status_bar.showMessage(
+                    "Grounding DINO: no unannotated images remain.", 5000
+                )
+                return
+            self._warnEmptyScope(scope, engine)
+            return
 
         tasks = []
         for image_id in image_ids:
             image = get_image(image_id)
             if not image:
                 continue
-            project = get_project(self.current_project_id)
-            if not project:
-                return
-            image_path = self._resolveImagePath(image, project)
-            if not image_path:
-                # Bytes are missing (a failed move or a deleted file): skip it
-                # rather than handing a model an empty path.
-                continue
             tasks.append({
                 'image_id': image_id,
-                'image_path': image_path,
+                'filename': image.get('filename') or str(image_id),
+                'image': image,
             })
         if not tasks:
+            self._warnEmptyScope(scope, engine)
             return
 
-        text_prompt = ', '.join(prompts)
+        if run_id is None:
+            run_id = create_engine_run(project_id, engine, {
+                'prompts': prompts,
+                'threshold': threshold,
+                'low_spec': low_spec,
+                'device': device,
+                'scope_kind': scope_kind,
+            }, image_order)
+
+        open_image_id = self.current_image_id
 
         def worker(progress_callback=None):
-            if mode == 'local':
-                service = self.localGroundingDinoService(device)
-                device_label = service.device_description
-            else:
-                service = GroundingDINOSync(api_key)
-                device_label = 'cloud'
-            results = {}
+            current_shapes = []
+            failed: List[str] = []
+            unavailable: List[str] = []
+            others_changed = False
             total = len(tasks)
-            for i, task in enumerate(tasks):
-                def report(percent, message, _i=i):
-                    overall = int(((_i + percent / 100) / total) * 100)
-                    progress_callback(overall, message)
-                try:
-                    if mode == 'local':
-                        dets = service.detect(task['image_path'], prompts, threshold, report)
-                    else:
-                        dets = service.detect(task['image_path'], text_prompt, threshold, report)
-                    results[task['image_id']] = dets
-                except Exception as exc:
-                    logger.warning(
-                        "Grounding DINO failed on image %s: %s", task['image_id'], exc
+            thread_context = (
+                nullcontext() if remote else inference_threads(low_spec)
+            )
+            with thread_context:
+                service = (
+                    self.localGroundingDinoService(
+                        device, low_spec=low_spec,
+                        remote_config=remote_config,
                     )
-                    results[task['image_id']] = []
-            return {'results': results, 'mode': mode, 'device': device_label}
+                    if remote
+                    else self.localGroundingDinoService(
+                        device, low_spec=low_spec,
+                    )
+                )
+                try:
+                    resolver = self._remoteImageResolver(project_id)
+                    try:
+                        for i, task in enumerate(tasks):
+                            if not remote:
+                                # Reclaim garbage between images so a low-RAM
+                                # machine stays clear of the OS OOM killer.
+                                maybe_collect_memory()
+
+                            # CPU low-spec: widen the thread pool while the GUI
+                            # is idle, and shrink it back if the user starts
+                            # interacting so the UI stays responsive.
+                            retune = getattr(service, 'retune_threads', None)
+                            if (not remote and low_spec
+                                    and retune is not None
+                                    and getattr(service, 'device', None)
+                                    == DEVICE_CPU):
+                                retune(gui_idle_thread_count(), total - i)
+
+                            def report(percent, message, _i=i):
+                                overall = int(
+                                    ((_i + percent / 100) / total) * 100
+                                )
+                                if progress_callback is not None:
+                                    progress_callback(overall, message)
+
+                            try:
+                                path = resolver(task.get('image'))
+                            except Exception as exc:
+                                logger.warning(
+                                    "Could not resolve image %s: %s",
+                                    task['filename'], exc,
+                                )
+                                path = None
+                            if not path:
+                                unavailable.append(task['filename'])
+                                continue
+
+                            try:
+                                detections = service.detect(
+                                    path, prompts, threshold, report,
+                                )
+                            except (InterruptedError, RemoteAuthError, RemoteConfigError):
+                                raise
+                            except Exception as exc:
+                                logger.warning(
+                                    "Grounding DINO failed on image %s: %s",
+                                    task['filename'], exc,
+                                )
+                                failed.append(task['filename'])
+                                continue
+
+                            shapes = self._promptShapes(detections)
+                            if task['image_id'] == open_image_id:
+                                current_shapes = shapes
+                            else:
+                                if shapes:
+                                    image = get_image(task['image_id'])
+                                    annotation = get_annotation(
+                                        task['image_id']
+                                    )
+                                    existing = (
+                                        annotation['data'].get('shapes', [])
+                                        if annotation else []
+                                    )
+                                    self._saveShapesForImage(
+                                        image, list(existing) + shapes,
+                                    )
+                                    others_changed = True
+                                upsert_engine_done(
+                                    project_id, engine, task['image_id'],
+                                )
+                    finally:
+                        close = getattr(resolver, 'close', None)
+                        if close is not None:
+                            close()
+                finally:
+                    if remote or low_spec:
+                        service.unload()
+            return {
+                'run_id': run_id,
+                'current_shapes': current_shapes,
+                'open_image_id': open_image_id,
+                'others_changed': others_changed,
+                'failed': failed,
+                'unavailable': unavailable,
+                'low_spec': low_spec,
+            }
 
         def on_done(result: dict):
-            self._applyGroundingDinoResult(result)
+            if result.get('current_shapes'):
+                self._applyGroundingDinoCurrent(result['current_shapes'])
+            if result.get('open_image_id') is not None:
+                upsert_engine_done(
+                    project_id, engine, result['open_image_id'],
+                )
+            if result.get('others_changed'):
+                self._syncGridAnnotations()
+            rid = result.get('run_id')
+            if rid is not None:
+                complete_engine_run(rid)
+            done_count = len(engine_done_ids(project_id, engine))
+            suffix = " (low-spec)" if result.get('low_spec') else ""
+            self.status_bar.showMessage(
+                f"Grounding DINO: {done_count} image(s) annotated{suffix}",
+                8000,
+            )
+            self._reportUnavailableImages("Grounding DINO", result)
+            dialog = self._auto_annotate_dialog
+            if dialog is not None and hasattr(dialog, "updateScopeCounts"):
+                dialog.updateScopeCounts()
 
         def on_error(message: str):
+            if self.current_project_id == project_id:
+                self._syncGridAnnotations()
+            dialog = self._auto_annotate_dialog
+            if dialog is not None and hasattr(dialog, "updateScopeCounts"):
+                dialog.updateScopeCounts()
+            if message == "Job cancelled":
+                # Images finished before the interrupt were written
+                # incrementally; surface them in the grid.
+                self.status_bar.showMessage(
+                    "Grounding DINO interrupted — progress saved; "
+                    "resume from the dialog.",
+                    10000,
+                )
+                return
             QMessageBox.critical(
                 self, "Grounding DINO Failed", f"Inference failed:\n{message}"
             )
@@ -2174,62 +2850,32 @@ class AutoAnnotateMixin:
             title="Running Grounding DINO",
         )
 
-    def _applyGroundingDinoResult(self, result: dict):
-        """Add detected rectangles; undoable current, direct write for others."""
-        results = result.get('results') or {}
-        added = 0
-        others_changed = False
-        current_changed = False
-        ordered = sorted(
-            results.items(),
-            key=lambda item: item[0] == self.current_image_id,
-        )
-        for image_id, detections in ordered:
-            if not detections:
+    @staticmethod
+    def _promptShapes(detections):
+        """Convert detection dicts into LabelMe rectangle shapes."""
+        shapes = []
+        for det in detections or []:
+            box = det.get('box') or []
+            if len(box) < 4:
                 continue
-            image = get_image(image_id)
-            if not image:
-                continue
+            x1, y1, x2, y2 = box[:4]
+            shapes.append({
+                'label': det.get('label') or 'object',
+                'points': [[x1, y1], [x2, y2]],
+                'group_id': None,
+                'description': '',
+                'shape_type': 'rectangle',
+                'flags': {},
+                'mask': None,
+            })
+        return shapes
 
-            shapes = []
-            for det in detections:
-                box = det.get('box') or []
-                if len(box) < 4:
-                    continue
-                x1, y1, x2, y2 = box[:4]
-                shapes.append({
-                    'label': det.get('label') or 'object',
-                    'points': [[x1, y1], [x2, y2]],
-                    'group_id': None,
-                    'description': '',
-                    'shape_type': 'rectangle',
-                    'flags': {},
-                    'mask': None,
-                })
-            if not shapes:
-                continue
-
-            if image_id == self.current_image_id:
-                self.canvas.appendShapes(shapes)
-                self.saveAnnotation(silent=True)
-                current_changed = True
-            else:
-                annotation = get_annotation(image_id)
-                existing = annotation['data'].get('shapes', []) if annotation else []
-                self._saveShapesForImage(image, list(existing) + shapes)
-                others_changed = True
-            added += len(shapes)
-
-        if others_changed and not current_changed:
-            self._syncGridAnnotations()
-
-        mode = result.get('mode')
-        if added:
-            self.status_bar.showMessage(
-                f"Grounding DINO added {added} shape(s) ({mode})", 6000
-            )
-        else:
-            self.status_bar.showMessage("Grounding DINO found no objects", 5000)
+    def _applyGroundingDinoCurrent(self, shapes):
+        """Apply the open image's detections through the canvas (undoable)."""
+        if not shapes:
+            return
+        self.canvas.appendShapes(shapes)
+        self.saveAnnotation(silent=True)
 
     # ------------------------------------------------------------------
     # Prompt OBB (Grounding DINO -> MobileSAM -> min-area rotated box)
@@ -2244,6 +2890,7 @@ class AutoAnnotateMixin:
         """
         if not self.current_project_id:
             return
+        project_id = self.current_project_id
         prompts = [p for p in (options.get('prompts') or []) if p]
         if not prompts:
             return
@@ -2253,19 +2900,12 @@ class AutoAnnotateMixin:
         fallback_box = bool(options.get('fallback_box', True))
         device = options.get('device') or 'auto'
         scope = options.get('scope') or 'current'
-        mode = options.get('mode') or self.groundingDinoMode()
-
-        api_key = ''
-        if mode == 'cloud':
-            api_key = self._hfApiKey()
-            if not api_key:
-                QMessageBox.warning(
-                    self, "Prompt OBB",
-                    "Cloud mode requires a Hugging Face API key.\n"
-                    "Set it in Settings → API Keys.",
-                )
+        remote = is_remote_device(device)
+        remote_config = None
+        if remote:
+            remote_config = self._requireRemoteConfig(options)
+            if remote_config is None:
                 return
-            scope = 'current'  # cloud processes one image at a time
 
         image_ids = self._resolveScopeImageIds(
             scope, options.get('image_ids')
@@ -2281,106 +2921,133 @@ class AutoAnnotateMixin:
             image = get_image(image_id)
             if not image:
                 continue
-            project = get_project(self.current_project_id)
-            if not project:
-                return
-            image_path = self._resolveImagePath(image, project)
-            if not image_path:
-                # Bytes are missing (a failed move or a deleted file): skip it
-                # rather than handing a model an empty path.
-                continue
             tasks.append({
                 'image_id': image_id,
-                'image_path': image_path,
+                'filename': image.get('filename') or str(image_id),
+                'image': image,
             })
         if not tasks:
             return
 
-        text_prompt = ', '.join(prompts)
-
         def worker(progress_callback=None):
-            if mode == 'local':
+            resolved, unavailable = self._resolveJobTasks(
+                tasks, project_id, progress_callback
+            )
+            if not resolved:
+                return {
+                    'results': {}, 'device': '',
+                    'fallback_count': 0, 'dropped_count': 0,
+                    'unavailable': unavailable, 'failed': [],
+                }
+            detector = None
+            segmenter = None
+            remote_obb = None
+            if remote:
+                remote_obb = RemotePromptObbService(remote_config)
+                device_label = remote_obb.device_description
+            else:
                 detector = self.localGroundingDinoService(device)
                 device_label = detector.device_description
-            else:
-                detector = GroundingDINOSync(api_key)
-                device_label = 'cloud'
-            segmenter = self.mobileSamService(device)
+                segmenter = self.mobileSamService(device)
             results = {}
+            failed = []
             fallback_count = 0
             dropped_count = 0
-            total = len(tasks)
+            total = len(resolved)
 
-            for index, task in enumerate(tasks):
-                def report(percent, message, _i=index):
-                    overall = int(((_i + percent / 100) / total) * 100)
-                    progress_callback(overall, message)
+            try:
+                for index, task in enumerate(resolved):
+                    def report(percent, message, _i=index):
+                        overall = int(((_i + percent / 100) / total) * 100)
+                        progress_callback(overall, message)
 
-                # DINO owns the first 45% of an image and MobileSAM the rest:
-                # a mask cannot exist before its box does.
-                def detect_report(percent, message, _report=report):
-                    _report(int(percent * 0.45), message)
+                    # DINO owns the first 45% of an image and MobileSAM the
+                    # rest: a mask cannot exist before its box does.
+                    def detect_report(percent, message, _report=report):
+                        _report(int(percent * 0.45), message)
 
-                def segment_report(percent, message, _report=report):
-                    _report(45 + int(percent * 0.55), message)
+                    def segment_report(percent, message, _report=report):
+                        _report(45 + int(percent * 0.55), message)
 
-                shapes = []
-                try:
-                    if mode == 'local':
-                        detections = detector.detect(
-                            task['image_path'], prompts, threshold,
-                            detect_report,
-                        )
-                    else:
-                        detections = detector.detect(
-                            task['image_path'], text_prompt, threshold,
-                            detect_report,
-                        )
-                    usable = [
-                        (det.get('box') or [], det.get('label') or 'object')
-                        for det in detections
-                        if len(det.get('box') or []) >= 4
-                    ]
-                    if usable:
-                        entries = segmenter.segment_oriented(
-                            task['image_path'],
-                            [box[:4] for box, _ in usable],
-                            [label for _, label in usable],
-                            segment_report,
-                            min_score=min_mask_score,
-                        )
-                        used = set()
-                        for prompt_index, label, corners in entries:
-                            used.add(prompt_index)
-                            shapes.append(oriented_shape(label, corners))
-                        missing = len(usable) - len(used)
-                        if missing:
-                            if fallback_box:
-                                for prompt_index, (box, label) in enumerate(usable):
-                                    if prompt_index in used:
-                                        continue
-                                    shapes.append(
-                                        fallback_rectangle_shape(label, box)
-                                    )
-                                fallback_count += missing
-                            else:
-                                dropped_count += missing
-                except Exception as exc:
-                    # One unreadable image must not abort a multi-image run.
-                    logger.warning(
-                        "Prompt OBB failed on image %s: %s",
-                        task['image_id'], exc,
-                    )
                     shapes = []
+                    try:
+                        if remote_obb is not None:
+                            remote_result = remote_obb.run(
+                                task['image_path'], prompts, threshold,
+                                min_mask_score=min_mask_score,
+                                fallback_box=fallback_box,
+                                progress_callback=report,
+                            )
+                            shapes = remote_result.get('shapes') or []
+                            fallback_count += int(
+                                remote_result.get('fallback_count') or 0
+                            )
+                            dropped_count += int(
+                                remote_result.get('dropped_count') or 0
+                            )
+                        else:
+                            detections = detector.detect(
+                                task['image_path'], prompts, threshold,
+                                detect_report,
+                            )
+                            usable = [
+                                (
+                                    det.get('box') or [],
+                                    det.get('label') or 'object',
+                                )
+                                for det in detections
+                                if len(det.get('box') or []) >= 4
+                            ]
+                            if usable:
+                                entries = segmenter.segment_oriented(
+                                    task['image_path'],
+                                    [box[:4] for box, _ in usable],
+                                    [label for _, label in usable],
+                                    segment_report,
+                                    min_score=min_mask_score,
+                                )
+                                used = set()
+                                for prompt_index, label, corners in entries:
+                                    used.add(prompt_index)
+                                    shapes.append(oriented_shape(label, corners))
+                                missing = len(usable) - len(used)
+                                if missing:
+                                    if fallback_box:
+                                        for prompt_index, (box, label) in enumerate(
+                                                usable):
+                                            if prompt_index in used:
+                                                continue
+                                            shapes.append(
+                                                fallback_rectangle_shape(
+                                                    label, box,
+                                                )
+                                            )
+                                        fallback_count += missing
+                                    else:
+                                        dropped_count += missing
+                    except (InterruptedError, RemoteAuthError, RemoteConfigError):
+                        raise
+                    except Exception as exc:
+                        # One unreadable image must not abort a multi-image run.
+                        logger.warning(
+                            "Prompt OBB failed on image %s: %s",
+                            task['filename'], exc,
+                        )
+                        failed.append(task['filename'])
+                        shapes = []
 
-                results[task['image_id']] = shapes
+                    results[task['image_id']] = shapes
+            finally:
+                if remote_obb is not None:
+                    remote_obb.unload()
 
             return {
                 'results': results,
-                'mode': mode,
                 'device': device_label,
                 'fallback_count': fallback_count,
                 'dropped_count': dropped_count,
+                'unavailable': unavailable,
+                'failed': failed,
             }
 
         def on_done(result: dict):
@@ -2397,6 +3064,7 @@ class AutoAnnotateMixin:
                     f"Prompt OBB added {added} shape(s); " + ", ".join(notes),
                     6000,
                 )
+            self._reportUnavailableImages("Prompt OBB", result)
 
         def on_error(message: str):
             QMessageBox.critical(

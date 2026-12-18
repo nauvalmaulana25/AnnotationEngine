@@ -7,7 +7,6 @@ from PySide6.QtWidgets import (
 )
 from annotation_engine.services.model_manager import mobile_sam_status
 from annotation_engine.ui.theme import set_role
-from .common import YOLO_SCOPE_CURRENT
 
 
 class PromptObbTabMixin:
@@ -81,10 +80,6 @@ class PromptObbTabMixin:
         
         self.prompt_obb_scope = QComboBox()
         self._addImageScopes(self.prompt_obb_scope, "All project images")
-        if self.gdino_mode == "cloud":
-            # Cloud offloads one image at a time, exactly like the DINO tab.
-            self.prompt_obb_scope.setEnabled(False)
-            self.prompt_obb_scope.setCurrentIndex(0)
         prompt_obb_layout.addRow("Images:", self.prompt_obb_scope)
         
         self.prompt_obb_status = QLabel("")
@@ -138,8 +133,10 @@ class PromptObbTabMixin:
                 "Enter at least one prompt (comma-separated).",
             )
             return
+        if self._warnRemoteUrlMissing("Prompt OBB"):
+            return
         
-        if not self.sam_model_present():
+        if not self._isRemoteMode() and not self.sam_model_present():
             reply = QMessageBox.question(
                 self, "MobileSAM Model Missing",
                 "Prompt OBB needs the MobileSAM checkpoint (about 39 MB).\n"
@@ -152,9 +149,6 @@ class PromptObbTabMixin:
             return
         
         scope = self.prompt_obb_scope.currentData()
-        if self.gdino_mode == "cloud":
-            # The cloud backend processes one image at a time.
-            scope = YOLO_SCOPE_CURRENT
         
         self.runPromptObb.emit(self._payload({
             'prompts': prompts,
@@ -175,17 +169,16 @@ class PromptObbTabMixin:
             self.prompt_obb_scope, self.prompt_obb_download_btn,
         ):
             widget.setEnabled(not running)
-        if not running and self.gdino_mode == "cloud":
-            # The cloud backend stays single-image even after a run.
-            self.prompt_obb_scope.setEnabled(False)
         self._updatePromptObbRunState()
 
     def refreshPromptObbStatus(self):
         """Describe the two models the Prompt OBB pipeline needs."""
-        mode = (
-            "Local (GPU)" if self.gdino_mode == "local"
-            else "Cloud (Hugging Face API)"
-        )
+        if self._isRemoteMode():
+            self.prompt_obb_status.setText(
+                "Grounding DINO: Remote GPU · MobileSAM: Remote GPU"
+            )
+            self.prompt_obb_download_btn.setVisible(False)
+            return
         status = mobile_sam_status()
         if status['present']:
             size_mb = status['size'] / (1024 * 1024)
@@ -195,5 +188,5 @@ class PromptObbTabMixin:
             sam = "MobileSAM not downloaded"
             self.prompt_obb_download_btn.setVisible(True)
         self.prompt_obb_status.setText(
-            f"Grounding DINO: {mode} · {sam}"
+            f"Grounding DINO: Local · {sam}"
         )

@@ -10,8 +10,7 @@ from typing import Dict, Tuple
 
 # name -> (module, attribute)
 _EXPORTS: Dict[str, Tuple[str, str]] = {
-    'GroundingDINOService': ('.grounding_dino', 'GroundingDINOService'),
-    'GroundingDINOSync': ('.grounding_dino', 'GroundingDINOSync'),
+    'LocalGroundingDINOService': ('.grounding_dino', 'LocalGroundingDINOService'),
     'MobileSAMService': ('.mobile_sam', 'MobileSAMService'),
     'YOLOEService': ('.yoloe_service', 'YOLOEService'),
     'ModelDownloadError': ('.model_manager', 'ModelDownloadError'),

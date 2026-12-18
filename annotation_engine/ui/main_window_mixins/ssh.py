@@ -3,6 +3,7 @@
 import logging
 import os
 import posixpath
+import threading
 from typing import Optional
 from annotation_engine.core.database import (
     get_project, get_image, update_image,
@@ -120,6 +121,11 @@ class SshMixin:
                           width: int, height: int):
         self._backfillDimensions(image_id, width, height)
         if self.sidebar is not None:
+            # The grid keeps its own row copies: push the backfilled size so
+            # overlay scaling and the dimensions label update without a reload.
+            image = get_image(image_id)
+            if image:
+                self.sidebar.updateImageMetadata([image])
             self.sidebar.invalidateThumbnail(image_id)
 
     def _onThumbnailFailed(self, image_id: int, error: str):
@@ -166,6 +172,85 @@ class SshMixin:
         bytes are missing, which callers treat as "skip this image".
         """
         return resolve_image_path(image, project) or ''
+
+    def _remoteImageResolver(self, project_id: int):
+        """Return a thread-safe ``resolver(image) -> local path`` for a project.
+
+        Safe to call from a background job thread: for SSH projects it keeps
+        its own connection (never the prefetcher or the main-thread client)
+        and caches images into the project's local cache dir. Local and
+        database-backed projects resolve synchronously. The resolver returns
+        ``None`` when the image's bytes cannot be read; callers skip it.
+
+        The returned callable has a ``close()`` method to release the SSH
+        connection, and a ``remote`` flag so callers can report fetch progress.
+        """
+        project = get_project(project_id)
+        if not project:
+            def resolve_missing(_image):
+                return None
+
+            resolve_missing.close = lambda: None
+            resolve_missing.remote = False
+            return resolve_missing
+
+        if not project.get('remote_host'):
+            def resolve_local(image: dict):
+                path = resolve_image_path(image, project)
+                if not path or not os.path.exists(path):
+                    return None
+                return path
+
+            resolve_local.close = lambda: None
+            resolve_local.remote = False
+            return resolve_local
+
+        holder = {'client': None}
+
+        def resolve(image: dict):
+            local_path = os.path.join(project['base_path'], image['relative_path'])
+            if os.path.exists(local_path):
+                return local_path
+            try:
+                if holder['client'] is None:
+                    holder['client'] = self._newSshClient(project_id)
+                client = holder['client']
+                if client is None:
+                    return None
+                remote_path = self._remotePathFor(image, project)
+                # Fetch through a per-thread staging name: the prefetcher may
+                # be downloading the same image for a visible tile, and both
+                # use ``<path>.part`` internally.
+                staging = local_path + f".fetch.{threading.get_ident()}"
+                try:
+                    if client.fetch(remote_path, staging):
+                        os.replace(staging, local_path)
+                        self._backfillFromFile(image, local_path)
+                        return local_path
+                finally:
+                    try:
+                        os.unlink(staging)
+                    except OSError:
+                        pass
+            except Exception as exc:
+                logger.warning(
+                    "Remote fetch failed for %s: %s", image.get('id'), exc
+                )
+                holder['client'] = None
+            return None
+
+        def close():
+            client = holder['client']
+            holder['client'] = None
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+        resolve.close = close
+        resolve.remote = True
+        return resolve
 
     def ensure_local_image(self, image: dict) -> Optional[str]:
         """Return a local path for an image, fetching it from SSH on demand.

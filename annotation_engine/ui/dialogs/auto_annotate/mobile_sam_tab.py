@@ -152,6 +152,18 @@ class MobileSamTabMixin:
 
     def refreshModelStatus(self):
         """Show whether the MobileSAM checkpoint is available locally."""
+        if self._isRemoteMode():
+            self.sam_model_label.setText("Runs on the remote GPU")
+            set_role(self.sam_model_label, "success")
+            self.sam_model_path_label.setText(
+                "The remote worker loads MobileSAM; no local checkpoint is "
+                "needed."
+            )
+            self.sam_download_btn.setVisible(False)
+            if hasattr(self, "prompt_obb_status"):
+                self.refreshPromptObbStatus()
+            return
+
         status = mobile_sam_status()
         if status['present']:
             size_mb = status['size'] / (1024 * 1024)
@@ -174,7 +186,9 @@ class MobileSamTabMixin:
 
     def _emitMobileSAM(self):
         """Collect the MobileSAM options and ask the window to run them."""
-        if not self.sam_model_present():
+        if self._warnRemoteUrlMissing("MobileSAM"):
+            return
+        if not self._isRemoteMode() and not self.sam_model_present():
             reply = QMessageBox.question(
                 self, "MobileSAM Model Missing",
                 "The MobileSAM model is not downloaded yet.\n"

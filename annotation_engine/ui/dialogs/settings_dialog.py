@@ -80,8 +80,10 @@ class SettingsDialog(QDialog):
         
         self.hf_api_key = QLineEdit()
         self.hf_api_key.setEchoMode(QLineEdit.Password)
-        self.hf_api_key.setPlaceholderText("Enter Hugging Face API key")
-        api_layout.addRow("Hugging Face API Key:", self.hf_api_key)
+        self.hf_api_key.setPlaceholderText(
+            "Optional token for Hub model downloads"
+        )
+        api_layout.addRow("Hugging Face token:", self.hf_api_key)
         
         self.show_key = QCheckBox("Show key")
         self.show_key.toggled.connect(lambda checked: self.hf_api_key.setEchoMode(

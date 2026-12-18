@@ -236,6 +236,45 @@ class ImageGridModel(QAbstractListModel):
             changed += 1
         return changed
 
+    def updateImageMetadata(self, rows):
+        """Refresh existing rows' metadata in place from fresh DB rows.
+
+        Images imported over SSH start with unknown dimensions and no
+        annotation flag; backfilling the database is not enough because the
+        grid holds its own copies. Updating them in place (rather than a model
+        reset) keeps selection, scroll position and cached thumbnails, while
+        clearing overlays and stale decode failures for rows that changed.
+        """
+        latest = {
+            int(row['id']): row
+            for row in (rows or [])
+            if row and row.get('id') is not None
+        }
+        if not latest:
+            return 0
+        fields = ('width', 'height', 'has_annotation', 'filename', 'split')
+        changed = 0
+        for row, image in enumerate(self.images):
+            fresh = latest.get(image.get('id'))
+            if not fresh:
+                continue
+            if not any(
+                field in fresh and image.get(field) != fresh.get(field)
+                for field in fields
+            ):
+                continue
+            for field in fields:
+                if field in fresh:
+                    image[field] = fresh.get(field)
+            self.overlays.pop(image.get('id'), None)
+            self._thumb_failures.discard(image.get('id'))
+            idx = self.index(row, 0)
+            self.dataChanged.emit(
+                idx, idx, [Qt.UserRole, Qt.DecorationRole, Qt.DisplayRole]
+            )
+            changed += 1
+        return changed
+
     def invalidateOverlay(self, image_id: int):
         """Drop a single image's cached overlay so it is recomposed next paint."""
         self.overlays.pop(image_id, None)
@@ -1117,6 +1156,13 @@ class ImageGridWidget(QWidget):
     def setThumbnailRequest(self, request):
         """Set a background decode callback for local/DB thumbnails."""
         self.model.setThumbnailRequest(request)
+
+    def updateImageMetadata(self, rows):
+        """Refresh grid image rows in place (dimensions, annotated flag)."""
+        changed = self.model.updateImageMetadata(rows)
+        if changed:
+            self.list_view.viewport().update()
+        return changed
 
     def setThumbnailSize(self, size: int):
         """Resize grid tiles and drop cached pixmaps so they rebuild.
