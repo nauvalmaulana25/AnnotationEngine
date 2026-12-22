@@ -80,3 +80,9 @@ models/
 
 # IDE specific
 *.code-workspace
+
+# Local notes/docs are intentionally untracked
+*.txt
+*.md
+!/requirements.txt
+!/README.md

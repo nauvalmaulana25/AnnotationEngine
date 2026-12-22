@@ -26,6 +26,7 @@ from annotation_engine.services.device import (
     DEVICE_AUTO,
     DEVICE_CPU,
     describe_device,
+    is_remote_device,
     inference_threads,  # noqa: F401  re-exported for existing callers
     low_spec_thread_count,
     resolve_device,
@@ -95,6 +96,11 @@ class LocalGroundingDINOService:
                  device: str = DEVICE_AUTO,
                  token: Optional[str] = None,
                  low_spec: bool = False):
+        if is_remote_device(device):
+            raise ValueError(
+                "Remote inference uses RemoteGroundingDINOService, not the "
+                "local Grounding DINO service."
+            )
         self.model_id = model_id
         self.device_preference = device
         self.token = token

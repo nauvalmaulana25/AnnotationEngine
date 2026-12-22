@@ -5,12 +5,17 @@ from typing import List
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QLabel, QPushButton, QComboBox, QTabWidget,
     QProgressBar, QHBoxLayout, QFrame, QLineEdit, QWidget, QMessageBox,
+    QSpinBox, QDoubleSpinBox, QCheckBox,
 )
 from PySide6.QtCore import QSettings, QThread, Signal, Slot
 from annotation_engine.services.device import (
     DEVICE_AUTO, DEVICE_REMOTE, describe_device, is_remote_device, list_devices,
 )
 from annotation_engine.services.remote_inference import (
+    DEFAULT_MAX_IMAGE_SIDE, DEFAULT_MAX_IN_FLIGHT, MAX_BATCH_SIZE,
+    MAX_IN_FLIGHT_LIMIT, REMOTE_BATCH_SIZE_SETTING_KEY,
+    REMOTE_FAST_SIZE_SETTING_KEY, REMOTE_FP16_SETTING_KEY,
+    REMOTE_MAX_IN_FLIGHT_SETTING_KEY, REMOTE_PREFETCH_SETTING_KEY,
     REMOTE_TOKEN_SETTING_KEY, REMOTE_URL_SETTING_KEY, RemoteConfig,
     RemoteConfigError, RemoteInferenceClient, normalize_server_url,
 )
@@ -33,6 +38,12 @@ from .keypoints_tab import KeypointsTabMixin
 # Health probes outlive the dialog when the user closes it mid-request, so the
 # running QThread objects are kept alive here until their finished signal fires.
 _ACTIVE_HEALTH_PROBES = set()
+
+# Defaults for the remote performance controls (kept conservative).
+DEFAULT_REMOTE_BATCH_SIZE = MAX_BATCH_SIZE
+DEFAULT_REMOTE_PREFETCH = 2
+DEFAULT_REMOTE_FAST_SIZE = DEFAULT_MAX_IMAGE_SIDE
+DEFAULT_REMOTE_FP16 = False
 
 
 class _RemoteHealthProbe(QThread):
@@ -253,6 +264,9 @@ class AutoAnnotateDialog(
         token_row.addWidget(self.remote_token_toggle)
         grid.addLayout(token_row)
 
+        self.remote_performance_panel = self._buildRemotePerformancePanel()
+        grid.addWidget(self.remote_performance_panel)
+
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 0, 0, 0)
         self.remote_test_btn = QPushButton("Test Connection")
@@ -269,6 +283,88 @@ class AutoAnnotateDialog(
         panel.setVisible(False)
         return panel
 
+    def _buildRemotePerformancePanel(self) -> QWidget:
+        """Build advanced remote performance controls (hidden by default)."""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        self.remote_advanced_toggle = QPushButton("Advanced performance")
+        self.remote_advanced_toggle.setCheckable(True)
+        self.remote_advanced_toggle.setToolTip(
+            "Show remote batch, prefetch and precision controls"
+        )
+        layout.addWidget(self.remote_advanced_toggle)
+
+        self.remote_advanced_panel = QWidget()
+        form = QVBoxLayout(self.remote_advanced_panel)
+        form.setContentsMargins(12, 0, 0, 0)
+        form.setSpacing(4)
+
+        batch_row = QHBoxLayout()
+        batch_row.addWidget(QLabel("Batch size:"))
+        self.remote_batch_size_spin = QSpinBox()
+        self.remote_batch_size_spin.setRange(1, MAX_BATCH_SIZE)
+        self.remote_batch_size_spin.setValue(DEFAULT_REMOTE_BATCH_SIZE)
+        self.remote_batch_size_spin.setToolTip(
+            "Images sent per remote batch request"
+        )
+        batch_row.addWidget(self.remote_batch_size_spin)
+        form.addLayout(batch_row)
+
+        prefetch_row = QHBoxLayout()
+        prefetch_row.addWidget(QLabel("Prefetch images:"))
+        self.remote_prefetch_spin = QSpinBox()
+        self.remote_prefetch_spin.setRange(0, 4)
+        self.remote_prefetch_spin.setValue(DEFAULT_REMOTE_PREFETCH)
+        self.remote_prefetch_spin.setToolTip(
+            "Prepare up to this many images ahead on the background encoder"
+        )
+        prefetch_row.addWidget(self.remote_prefetch_spin)
+        form.addLayout(prefetch_row)
+
+        inflight_row = QHBoxLayout()
+        inflight_row.addWidget(QLabel("Concurrent requests:"))
+        self.remote_inflight_spin = QSpinBox()
+        self.remote_inflight_spin.setRange(1, MAX_IN_FLIGHT_LIMIT)
+        self.remote_inflight_spin.setValue(DEFAULT_MAX_IN_FLIGHT)
+        self.remote_inflight_spin.setToolTip(
+            "Requests in flight; keep at 1 unless the worker is configured "
+            "for GPU concurrency"
+        )
+        inflight_row.addWidget(self.remote_inflight_spin)
+        form.addLayout(inflight_row)
+
+        size_row = QHBoxLayout()
+        size_row.addWidget(QLabel("Upload max side (px):"))
+        self.remote_size_spin = QSpinBox()
+        self.remote_size_spin.setRange(256, 2048)
+        self.remote_size_spin.setSingleStep(64)
+        self.remote_size_spin.setValue(DEFAULT_REMOTE_FAST_SIZE)
+        self.remote_size_spin.setToolTip(
+            "Longest side of the JPEG sent to the worker; smaller is faster"
+        )
+        size_row.addWidget(self.remote_size_spin)
+        form.addLayout(size_row)
+
+        self.remote_fp16_check = QCheckBox(
+            "Request FP16/AMP on the remote worker (if supported)"
+        )
+        self.remote_fp16_check.setChecked(DEFAULT_REMOTE_FP16)
+        self.remote_fp16_check.setToolTip(
+            "Sends use_amp to the worker; ignored if the worker/model "
+            "does not support it"
+        )
+        form.addWidget(self.remote_fp16_check)
+
+        layout.addWidget(self.remote_advanced_panel)
+        self.remote_advanced_toggle.toggled.connect(
+            self.remote_advanced_panel.setVisible
+        )
+        self.remote_advanced_panel.setVisible(False)
+        return panel
+
     def _restoreRemoteFields(self):
         settings = QSettings()
         self.remote_url_edit.blockSignals(True)
@@ -282,6 +378,91 @@ class AutoAnnotateDialog(
         self.remote_token_edit.blockSignals(True)
         self.remote_token_edit.setText(token)
         self.remote_token_edit.blockSignals(False)
+        self._restoreRemotePerformance()
+
+    def _restoreRemotePerformance(self):
+        """Restore remote performance controls from QSettings."""
+        if not hasattr(self, "remote_batch_size_spin"):
+            return
+        settings = QSettings()
+
+        def _int(key, default, low, high):
+            try:
+                value = int(settings.value(key, default))
+            except (TypeError, ValueError):
+                value = default
+            return max(low, min(high, value))
+
+        self.remote_batch_size_spin.setValue(_int(
+            REMOTE_BATCH_SIZE_SETTING_KEY, DEFAULT_REMOTE_BATCH_SIZE,
+            1, MAX_BATCH_SIZE,
+        ))
+        self.remote_prefetch_spin.setValue(_int(
+            REMOTE_PREFETCH_SETTING_KEY, DEFAULT_REMOTE_PREFETCH, 0, 4,
+        ))
+        self.remote_inflight_spin.setValue(_int(
+            REMOTE_MAX_IN_FLIGHT_SETTING_KEY, DEFAULT_MAX_IN_FLIGHT,
+            1, MAX_IN_FLIGHT_LIMIT,
+        ))
+        self.remote_size_spin.setValue(_int(
+            REMOTE_FAST_SIZE_SETTING_KEY, DEFAULT_REMOTE_FAST_SIZE,
+            256, 2048,
+        ))
+        raw_fp16 = str(
+            settings.value(REMOTE_FP16_SETTING_KEY, "")
+        ).strip().lower()
+        self.remote_fp16_check.setChecked(raw_fp16 in ("1", "true", "yes"))
+
+    def _saveRemotePerformance(self, *args):
+        """Persist remote performance controls to QSettings."""
+        if not hasattr(self, "remote_batch_size_spin"):
+            return
+        settings = QSettings()
+        settings.setValue(
+            REMOTE_BATCH_SIZE_SETTING_KEY,
+            int(self.remote_batch_size_spin.value()),
+        )
+        settings.setValue(
+            REMOTE_PREFETCH_SETTING_KEY,
+            int(self.remote_prefetch_spin.value()),
+        )
+        settings.setValue(
+            REMOTE_MAX_IN_FLIGHT_SETTING_KEY,
+            int(self.remote_inflight_spin.value()),
+        )
+        settings.setValue(
+            REMOTE_FAST_SIZE_SETTING_KEY,
+            int(self.remote_size_spin.value()),
+        )
+        settings.setValue(
+            REMOTE_FP16_SETTING_KEY,
+            "1" if self.remote_fp16_check.isChecked() else "0",
+        )
+
+    def remotePerformanceSettings(self) -> dict:
+        """Current remote performance settings (for payloads/tests)."""
+        return {
+            "batch_size": int(getattr(
+                self, "remote_batch_size_spin", None
+            ) and self.remote_batch_size_spin.value()
+                or DEFAULT_REMOTE_BATCH_SIZE),
+            "prefetch": int(getattr(
+                self, "remote_prefetch_spin", None
+            ) and self.remote_prefetch_spin.value()
+                or DEFAULT_REMOTE_PREFETCH),
+            "max_in_flight": int(getattr(
+                self, "remote_inflight_spin", None
+            ) and self.remote_inflight_spin.value()
+                or DEFAULT_MAX_IN_FLIGHT),
+            "max_image_side": int(getattr(
+                self, "remote_size_spin", None
+            ) and self.remote_size_spin.value()
+                or DEFAULT_REMOTE_FAST_SIZE),
+            "use_amp": bool(
+                getattr(self, "remote_fp16_check", None)
+                and self.remote_fp16_check.isChecked()
+            ),
+        }
 
     def _remoteEncryption(self):
         if self._remote_encryption_cache is not None:
@@ -359,6 +540,8 @@ class AutoAnnotateDialog(
             return
 
         self.remote_panel.setVisible(True)
+        if hasattr(self, "remote_performance_panel"):
+            self.remote_performance_panel.setVisible(True)
         url = self.remote_url_edit.text().strip()
         token = self.remote_token_edit.text().strip()
         if self._remote_health_info:
@@ -534,13 +717,16 @@ class AutoAnnotateDialog(
         payload = {**extra, 'device': device}
         if is_remote_device(device):
             self._saveRemoteFields()
+            self._saveRemotePerformance()
             payload['remote_url'] = self.remote_url_edit.text().strip()
             payload['remote_token'] = self.remote_token_edit.text().strip()
+            payload.update(self.remotePerformanceSettings())
         return payload
 
     def done(self, result):
         """Persist remote connection fields when the dialog closes."""
         self._saveRemoteFields()
+        self._saveRemotePerformance()
         super().done(result)
 
     def _selectedImagesText(self) -> str:

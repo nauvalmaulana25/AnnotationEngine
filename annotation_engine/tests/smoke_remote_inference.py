@@ -462,11 +462,32 @@ check("remote Grounding DINO reports progress",
       progress_events and progress_events[-1][0] == 100
       and "Found 2 objects" in progress_events[-1][1],
       progress_events)
+_gdino_timing = gdino.last_timing
+check("remote Grounding DINO records timing fields",
+      isinstance(_gdino_timing, dict)
+      and set(_gdino_timing) == {
+          "encode_ms", "http_ms", "server_inference_ms", "transfer_ms",
+          "rescale_ms", "total_ms",
+      }
+      and _gdino_timing["server_inference_ms"] == 84.2
+      and _gdino_timing["encode_ms"] >= 0
+      and _gdino_timing["http_ms"] >= 0
+      and _gdino_timing["rescale_ms"] >= 0
+      and _gdino_timing["total_ms"] >= _gdino_timing["http_ms"]
+      and abs(_gdino_timing["total_ms"] - (
+          _gdino_timing["encode_ms"] + _gdino_timing["http_ms"]
+          + _gdino_timing["rescale_ms"]
+      )) <= 0.05
+      and abs(_gdino_timing["transfer_ms"] - max(
+          0.0, _gdino_timing["http_ms"] - _gdino_timing["server_inference_ms"]
+      )) <= 0.01,
+      _gdino_timing)
 
 gdino_requests.clear()
 empty = gdino.detect(str(gdino_image), ["  "], 0.3)
 check("remote Grounding DINO empty prompts skip the network",
-      empty == [] and not gdino_requests)
+      empty == [] and not gdino_requests and gdino.last_timing is None,
+      (empty, gdino.last_timing))
 expect_raises("invalid threshold is rejected", ri.RemoteConfigError,
               lambda: gdino.detect(str(gdino_image), ["person"], 1.5))
 expect_raises("unreadable image fails before upload", ri.RemoteImageError,
@@ -516,11 +537,26 @@ expect_raises("non-numeric score is rejected", ri.RemoteResponseError,
                                   "box": [1, 1, 10, 10]}],
               }))
 
+_no_ms_service = ri.RemoteGroundingDINOService(
+    gdino_cfg,
+    transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+        "api_version": "1", "image_size": [600, 400], "detections": [],
+    })),
+    max_image_side=600,
+)
+_no_ms_service.detect(str(gdino_image), ["person"], 0.3)
+check("missing inference_ms defaults server time to zero",
+      _no_ms_service.last_timing["server_inference_ms"] == 0.0
+      and _no_ms_service.last_timing["transfer_ms"]
+      == _no_ms_service.last_timing["http_ms"],
+      _no_ms_service.last_timing)
+_no_ms_service.unload()
+
 check("remote Grounding DINO health check works",
       gdino.health().get("gpu_name") == "Tesla T4" and gdino_health_seen)
 gdino.unload()
 check("remote Grounding DINO unload closes its client",
-      gdino._client is None)
+      gdino._client is None and gdino.last_timing is None)
 gdino_requests.clear()
 gdino.detect(str(gdino_image), ["person"], 0.3)
 gdino.unload()
@@ -615,6 +651,13 @@ check("remote MobileSAM reports progress",
       ms_progress and ms_progress[-1][0] == 100
       and "Generated 1 mask(s)" in ms_progress[-1][1],
       ms_progress)
+_sam_timing = sam.last_timing
+check("remote MobileSAM records timing with server inference time",
+      isinstance(_sam_timing, dict)
+      and _sam_timing["server_inference_ms"] == 42.5
+      and _sam_timing["total_ms"] >= _sam_timing["http_ms"] >= 0
+      and _sam_timing["encode_ms"] >= 0,
+      _sam_timing)
 
 ms_requests.clear()
 ms_mode["mode"] = "oriented"
@@ -850,6 +893,13 @@ check("remote Prompt OBB reports progress",
       obb_progress and obb_progress[-1][0] == 100
       and "Found 2 shape(s)" in obb_progress[-1][1],
       obb_progress)
+_obb_timing = obb.last_timing
+check("remote Prompt OBB records timing with server inference time",
+      isinstance(_obb_timing, dict)
+      and _obb_timing["server_inference_ms"] == 130.0
+      and _obb_timing["total_ms"] >= _obb_timing["http_ms"] >= 0
+      and _obb_timing["rescale_ms"] >= 0,
+      _obb_timing)
 
 obb_requests.clear()
 empty_obb = obb.run(str(obb_image), ["  "])
@@ -1020,6 +1070,13 @@ check("remote YOLO-E reports progress",
       yoloe_progress and yoloe_progress[-1][0] == 100
       and "Found 1 shape(s)" in yoloe_progress[-1][1],
       yoloe_progress)
+_yoloe_timing = yoloe.last_timing
+check("remote YOLO-E records timing with server inference time",
+      isinstance(_yoloe_timing, dict)
+      and _yoloe_timing["server_inference_ms"] == 55.0
+      and _yoloe_timing["total_ms"] >= _yoloe_timing["http_ms"] >= 0
+      and _yoloe_timing["encode_ms"] >= 0,
+      _yoloe_timing)
 
 yoloe_requests.clear()
 yoloe_payload["output"] = "rectangle"
@@ -1110,6 +1167,664 @@ yoloe_payload["output"] = "polygon"
 yoloe.predict(str(yoloe_image), ["person"], output="polygon")
 check("remote YOLO-E predict works after unload",
       len(yoloe_requests) == 1)
+
+# ------------------------------------------------------- image prefetch (Batch 2)
+pf_one = TMP / "pf_one.jpg"
+pf_two = TMP / "pf_two.png"
+pf_three = TMP / "pf_three.jpg"
+Image.new("RGB", (200, 100), (40, 80, 120)).save(pf_one)
+Image.new("RGB", (300, 300), (120, 80, 40)).save(pf_two)
+Image.new("RGB", (160, 240), (80, 120, 40)).save(pf_three)
+
+with ri.ImagePrefetcher(
+    [pf_one, pf_two, pf_three], max_side=100,
+) as prefetcher:
+    check("prefetcher caps buffered prepared images at two",
+          prefetcher._queue.maxsize == 2 and len(prefetcher) == 3,
+          prefetcher._queue.maxsize)
+    pf_results = [prefetcher.take(), prefetcher.take(), prefetcher.take()]
+    check("prefetcher preserves input order and resizes each image",
+          [(img.orig_w, img.orig_h, img.sent_w, img.sent_h)
+           for img in pf_results]
+          == [(200, 100, 100, 50), (300, 300, 100, 100),
+              (160, 240, 67, 100)],
+          [(img.orig_w, img.orig_h, img.sent_w, img.sent_h)
+           for img in pf_results])
+    check("prefetcher records encode time on each prepared image",
+          all(isinstance(img.encode_ms, float) and img.encode_ms >= 0
+              for img in pf_results),
+          [img.encode_ms for img in pf_results])
+    try:
+        prefetcher.take()
+    except StopIteration:
+        _pf_exhausted = True
+    else:
+        _pf_exhausted = False
+    check("prefetcher signals exhaustion after the last image",
+          _pf_exhausted)
+
+missing_pf = TMP / "missing_pf.jpg"
+with ri.ImagePrefetcher(
+    [pf_one, missing_pf, pf_two], max_side=100,
+) as prefetcher:
+    first = prefetcher.take()
+    try:
+        prefetcher.take()
+    except ri.RemoteImageError:
+        _pf_error = True
+    else:
+        _pf_error = False
+    after_error = prefetcher.take()
+check("prefetcher yields per-image encode errors in order and continues",
+      _pf_error
+      and first.sent_w == 100
+      and after_error.sent_w == 100,
+      _pf_error)
+
+cancel_prefetch = ri.ImagePrefetcher(
+    [pf_one, pf_two, pf_three, pf_one, pf_two, pf_three], max_side=100,
+)
+cancel_prefetch.cancel()
+try:
+    cancel_prefetch.take()
+except InterruptedError:
+    _pf_cancelled = True
+else:
+    _pf_cancelled = False
+cancel_prefetch.close()
+cancel_prefetch.close()
+check("cancelled prefetcher wakes consumer and stops producing",
+      _pf_cancelled and not cancel_prefetch._thread.is_alive()
+      and cancel_prefetch._queue.empty(),
+      (_pf_cancelled, cancel_prefetch._thread.is_alive()))
+
+# Adapters consume pre-encoded images without re-encoding and keep timing.
+gdino_encoded = ri.prepare_image(str(gdino_image), max_side=600)
+_gdino_encoded_bytes = gdino_encoded.data
+_gdino_seen_bytes = []
+
+
+def gdino_encoded_handler(request):
+    _gdino_seen_bytes.append(b"image/jpeg" in request.read())
+    return httpx.Response(200, json={
+        "api_version": "1", "image_size": [600, 400],
+        "detections": [], "inference_ms": 12.0,
+    })
+
+
+service_encoded = ri.RemoteGroundingDINOService(
+    gdino_cfg, transport=httpx.MockTransport(gdino_encoded_handler),
+    max_image_side=600,
+)
+service_encoded.detect(
+    str(TMP / "does-not-exist.jpg"), ["person"], 0.3,
+    encoded=gdino_encoded,
+)
+check("pre-encoded adapter skips local image read and keeps encode time",
+      service_encoded.last_timing
+      and service_encoded.last_timing["encode_ms"]
+      == gdino_encoded.encode_ms
+      and service_encoded.last_timing["server_inference_ms"] == 12.0
+      and _gdino_seen_bytes == [True]
+      and len(_gdino_encoded_bytes) > 0,
+      (service_encoded.last_timing, _gdino_seen_bytes))
+service_encoded.unload()
+
+# MobileSAM, Prompt OBB and YOLO-E accept pre-encoded images too.
+encoded_for_sam = ri.prepare_image(str(ms_image), max_side=600)
+sam_encoded = ri.RemoteMobileSAMService(
+    ms_cfg, transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, json={
+            "api_version": "1", "image_size": [600, 400],
+            "results": [], "skipped": [], "inference_ms": 9.0,
+        },
+    )),
+    max_image_side=600,
+)
+sam_encoded.segment_labeled(
+    str(TMP / "no-such-sam.jpg"), [[10, 10, 40, 40]], ["cat"],
+    encoded=encoded_for_sam,
+)
+check("remote MobileSAM accepts a pre-encoded image and timing",
+      sam_encoded.last_timing
+      and sam_encoded.last_timing["encode_ms"]
+      == encoded_for_sam.encode_ms
+      and sam_encoded.last_timing["server_inference_ms"] == 9.0,
+      sam_encoded.last_timing)
+sam_encoded.unload()
+
+encoded_for_obb = ri.prepare_image(str(obb_image), max_side=600)
+obb_encoded = ri.RemotePromptObbService(
+    cfg, transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, json={
+            "api_version": "1", "image_size": [600, 400],
+            "shapes": [], "fallback_count": 0, "dropped_count": 0,
+            "inference_ms": 7.0,
+        },
+    )),
+    max_image_side=600,
+)
+obb_encoded.run(
+    str(TMP / "no-such-obb.jpg"), ["cat"], encoded=encoded_for_obb,
+)
+check("remote Prompt OBB accepts a pre-encoded image and timing",
+      obb_encoded.last_timing
+      and obb_encoded.last_timing["encode_ms"]
+      == encoded_for_obb.encode_ms
+      and obb_encoded.last_timing["server_inference_ms"] == 7.0,
+      obb_encoded.last_timing)
+obb_encoded.unload()
+
+encoded_for_yoloe = ri.prepare_image(str(yoloe_image), max_side=600)
+yoloe_encoded = ri.RemoteYOLOEService(
+    yoloe_cfg, "/models/yoloe-26s-seg.pt",
+    transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, json={
+            "api_version": "1", "image_size": [600, 400],
+            "shapes": [], "inference_ms": 6.0,
+        },
+    )),
+    max_image_side=600,
+)
+yoloe_encoded.prepare(["person"])
+yoloe_encoded.predict(
+    str(TMP / "no-such-yoloe.jpg"), None, 0.25, 0.45, "polygon",
+    encoded=encoded_for_yoloe,
+)
+check("remote YOLO-E accepts a pre-encoded image and timing",
+      yoloe_encoded.last_timing
+      and yoloe_encoded.last_timing["encode_ms"]
+      == encoded_for_yoloe.encode_ms
+      and yoloe_encoded.last_timing["server_inference_ms"] == 6.0,
+      yoloe_encoded.last_timing)
+yoloe_encoded.unload()
+
+# ------------------------------------------------------- batch adapters (Batch 5)
+# post_image_batch multipart + client-side validation.
+batch_seen = []
+
+
+def batch_echo_handler(request):
+    batch_seen.append(request)
+    return httpx.Response(200, json={
+        "api_version": "1", "results": [], "batch_inference_ms": 5.0,
+    })
+
+
+batch_cfg = ri.RemoteConfig(url="https://worker.example.com", token="t")
+batch_encoded_a = ri.prepare_image(str(pf_one), max_side=100)
+batch_encoded_b = ri.prepare_image(str(pf_two), max_side=100)
+
+with ri.RemoteInferenceClient(
+    batch_cfg, transport=httpx.MockTransport(batch_echo_handler),
+) as batch_client:
+    batch_client.post_image_batch("/v1/grounding-dino/detect-batch", [
+        {"request_id": "a", "encoded": batch_encoded_a,
+         "fields": {"prompts": ["person"], "threshold": 0.3}},
+        {"request_id": "b", "encoded": batch_encoded_b,
+         "fields": {"prompts": ["person"], "threshold": 0.3}},
+    ])
+_batch_body = batch_seen[0].read()
+check("post_image_batch uploads repeated images and items manifest",
+      batch_seen[0].url.path == "/v1/grounding-dino/detect-batch"
+      and batch_seen[0].headers["content-type"].startswith("multipart/form-data")
+      and _batch_body.count(b'name="images"') == 2
+      and b'name="items"' in _batch_body
+      and b'"request_id": "a"' in _batch_body
+      and b'"request_id": "b"' in _batch_body,
+      _batch_body[:600])
+
+expect_raises("post_image_batch rejects empty items", ri.RemoteConfigError,
+              lambda: batch_client.post_image_batch("/v1/x-batch", []))
+expect_raises("post_image_batch rejects too many items", ri.RemoteConfigError,
+              lambda: batch_client.post_image_batch(
+                  "/v1/x-batch",
+                  [{"request_id": f"r{i}", "encoded": batch_encoded_a}
+                   for i in range(5)],
+              ))
+expect_raises("post_image_batch rejects duplicate request_id",
+              ri.RemoteConfigError,
+              lambda: batch_client.post_image_batch("/v1/x-batch", [
+                  {"request_id": "dup", "encoded": batch_encoded_a},
+                  {"request_id": "dup", "encoded": batch_encoded_b},
+              ]))
+expect_raises("post_image_batch rejects empty request_id",
+              ri.RemoteConfigError,
+              lambda: batch_client.post_image_batch("/v1/x-batch", [
+                  {"request_id": " ", "encoded": batch_encoded_a},
+              ]))
+expect_raises("post_image_batch rejects non-encoded images",
+              ri.RemoteConfigError,
+              lambda: batch_client.post_image_batch("/v1/x-batch", [
+                  {"request_id": "a", "encoded": "nope"},
+              ]))
+
+# Grounding DINO batch: mixed outcomes, order and timing.
+gdino_batch_requests = []
+
+
+def gdino_batch_handler(request):
+    gdino_batch_requests.append(request)
+    return httpx.Response(200, json={
+        "api_version": "1",
+        "batch_inference_ms": 100.0,
+        "results": [
+            {"request_id": "ok1", "status": "ok",
+             "image_size": [600, 400], "inference_ms": 30.0,
+             "detections": [{"label": "person", "score": 0.8,
+                             "box": [10, 20, 300, 200]}],
+             "api_version": "1"},
+            {"request_id": "workererr", "status": "error",
+             "error": {"code": "invalid_image",
+                       "message": "Upload is not a readable image."}},
+            {"request_id": "badgeom", "status": "ok",
+             "image_size": [1024, 682], "inference_ms": 10.0,
+             "detections": []},
+        ],
+    })
+
+
+gdino_batch = ri.RemoteGroundingDINOService(
+    gdino_cfg, transport=httpx.MockTransport(gdino_batch_handler),
+    max_image_side=600,
+)
+missing_batch_image = str(TMP / "missing_batch_img.jpg")
+expect_raises("Grounding DINO batch rejects more than MAX_BATCH_SIZE items",
+              ri.RemoteConfigError,
+              lambda: gdino_batch.detect_batch(
+                  [{"request_id": f"r{i}", "image_path": str(gdino_image)}
+                   for i in range(5)],
+                  ["Person"], 0.35,
+              ))
+gdino_batch_requests.clear()
+batch_dets = gdino_batch.detect_batch([
+    {"request_id": "ok1", "image_path": str(gdino_image)},
+    {"request_id": "missing", "image_path": missing_batch_image},
+    {"request_id": "workererr", "image_path": str(gdino_image)},
+    {"request_id": "badgeom", "image_path": str(gdino_image)},
+], ["Person"], 0.35)
+check("Grounding DINO batch isolates local, worker and geometry errors",
+      list(batch_dets) == ["ok1", "missing", "workererr", "badgeom"]
+      and batch_dets["ok1"]["status"] == "ok"
+      and batch_dets["ok1"]["detections"] == [{
+          "label": "Person", "score": 0.8,
+          "box": [20.0, 40.0, 600.0, 400.0],
+      }]
+      and batch_dets["missing"]["status"] == "error"
+      and batch_dets["missing"]["error"]["code"] == "invalid_image"
+      and batch_dets["workererr"]["status"] == "error"
+      and batch_dets["workererr"]["error"]["code"] == "invalid_image"
+      and batch_dets["badgeom"]["status"] == "error"
+      and batch_dets["badgeom"]["error"]["code"] == "invalid_response",
+      batch_dets)
+check("Grounding DINO batch omits locally failed image from upload",
+      len(gdino_batch_requests) == 1
+      and gdino_batch_requests[0].read().count(b'name="images"') == 3,
+      len(gdino_batch_requests))
+check("Grounding DINO batch records per-item and aggregate timing",
+      gdino_batch.last_batch_timing
+      and gdino_batch.last_batch_timing["images"] == 4
+      and gdino_batch.last_batch_timing["sent"] == 3
+      and gdino_batch.last_batch_timing["ok"] == 1
+      and gdino_batch.last_batch_timing["failed"] == 3
+      and gdino_batch.last_batch_timing["batch_inference_ms"] == 100.0
+      and set(gdino_batch.last_timings) == {"ok1"}
+      and batch_dets["ok1"]["timing"]["server_inference_ms"] == 30.0
+      and batch_dets["ok1"]["image_size"] == [600, 400],
+      gdino_batch.last_batch_timing)
+gdino_batch.unload()
+
+# Missing result id -> per-item error; malformed envelope -> batch error.
+def _gdino_batch_payload(payload, items=None):
+    return ri.RemoteGroundingDINOService(
+        gdino_cfg,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=payload)
+        ),
+        max_image_side=600,
+    ).detect_batch(
+        items if items is not None else [
+            {"request_id": "a", "image_path": str(gdino_image)},
+            {"request_id": "b", "image_path": str(gdino_image)},
+        ],
+        ["person"], 0.3,
+    )
+
+
+missing_result = _gdino_batch_payload({
+    "api_version": "1", "results": [
+        {"request_id": "a", "status": "ok", "image_size": [600, 400],
+         "inference_ms": 5.0, "detections": []},
+    ],
+})
+check("missing batch item becomes per-item missing_result error",
+      missing_result["a"]["status"] == "ok"
+      and missing_result["b"]["status"] == "error"
+      and missing_result["b"]["error"]["code"] == "missing_result",
+      missing_result)
+expect_raises("batch response missing results list is rejected",
+              ri.RemoteResponseError,
+              lambda: _gdino_batch_payload({
+                  "api_version": "1", "batch_inference_ms": 1.0,
+              }))
+expect_raises("batch response with unexpected request_id is rejected",
+              ri.RemoteResponseError,
+              lambda: _gdino_batch_payload({
+                  "api_version": "1", "results": [
+                      {"request_id": "zzz", "status": "ok",
+                       "image_size": [600, 400], "detections": []},
+                  ],
+              }))
+expect_raises("batch response with duplicate request_id is rejected",
+              ri.RemoteResponseError,
+              lambda: _gdino_batch_payload({
+                  "api_version": "1", "results": [
+                      {"request_id": "a", "status": "ok",
+                       "image_size": [600, 400], "detections": []},
+                      {"request_id": "a", "status": "ok",
+                       "image_size": [600, 400], "detections": []},
+                  ],
+              }))
+expect_raises("batch response with wrong api_version is rejected",
+              ri.RemoteResponseError,
+              lambda: _gdino_batch_payload({
+                  "api_version": "2", "results": [],
+              }))
+malformed_detections = _gdino_batch_payload({
+    "api_version": "1", "results": [
+        {"request_id": "a", "status": "ok",
+         "image_size": [600, 400],
+         "detections": "not-a-list"},
+        {"request_id": "b", "status": "ok",
+         "image_size": [600, 400],
+         "detections": []},
+    ],
+})
+check("malformed item geometry becomes per-item invalid_response error",
+      malformed_detections["a"]["status"] == "error"
+      and malformed_detections["a"]["error"]["code"] == "invalid_response"
+      and malformed_detections["b"]["status"] == "ok",
+      malformed_detections)
+expect_raises("batch requires at least one item", ri.RemoteConfigError,
+              lambda: _gdino_batch_payload(
+                  {"api_version": "1", "results": []}, items=[]))
+
+# Auth error propagates as fatal for the batch.
+def gdino_batch_auth_handler(request):
+    return httpx.Response(401, json={
+        "error": {"code": "unauthorized", "message": "bad token"},
+    })
+
+
+auth_batch = ri.RemoteGroundingDINOService(
+    gdino_cfg, transport=httpx.MockTransport(gdino_batch_auth_handler),
+    max_image_side=600,
+)
+expect_raises("batch auth failure raises RemoteAuthError",
+              ri.RemoteAuthError,
+              lambda: auth_batch.detect_batch(
+                  [{"request_id": "a", "image_path": str(gdino_image)}],
+                  ["person"], 0.3,
+              ))
+expect_raises("batch size over limit raises before upload",
+              ri.RemoteConfigError,
+              lambda: auth_batch.detect_batch(
+                  [{"request_id": f"r{i}", "image_path": str(gdino_image)}
+                   for i in range(5)],
+                  ["person"], 0.3,
+              ))
+
+# MobileSAM batch (labeled + oriented) and local invalid-box skipping.
+sam_batch_requests = []
+
+
+def sam_batch_handler(request):
+    sam_batch_requests.append(request)
+    body = request.read()
+    if b'"request_id": "o1"' in body:
+        return httpx.Response(200, json={
+            "api_version": "1", "batch_inference_ms": 15.0,
+            "results": [
+                {"request_id": "o1", "status": "ok",
+                 "image_size": [600, 400], "inference_ms": 15.0,
+                 "results": [{"index": 0, "label": "cat", "score": 0.9,
+                              "points": [[100, 50], [200, 50],
+                                         [200, 150], [100, 150]]}],
+                 "skipped": []},
+            ],
+        })
+    return httpx.Response(200, json={
+        "api_version": "1", "batch_inference_ms": 20.0,
+        "results": [
+            {"request_id": "s1", "status": "ok", "image_size": [600, 400],
+             "inference_ms": 20.0,
+             "results": [{"index": 0, "label": "cat", "score": 0.9,
+                          "points": [[10, 10], [100, 10], [100, 100],
+                                     [10, 100]]}],
+             "skipped": []},
+        ],
+    })
+
+
+sam_batch = ri.RemoteMobileSAMService(
+    ms_cfg, transport=httpx.MockTransport(sam_batch_handler),
+    max_image_side=600,
+)
+sam_results = sam_batch.segment_labeled_batch([
+    {"request_id": "s1", "image_path": str(ms_image),
+     "boxes": [[10, 10, 100, 100], [5, 5, 5, 20]],
+     "labels": ["cat", "bad"]},
+    {"request_id": "s2", "image_path": str(ms_image),
+     "boxes": []},
+], min_score=0.1)
+check("MobileSAM batch rescales polygons and maps indices",
+      list(sam_results) == ["s1", "s2"]
+      and sam_results["s1"]["status"] == "ok"
+      and sam_results["s1"]["entries"] == [(
+          0, "cat",
+          [[20.0, 20.0], [200.0, 20.0], [200.0, 200.0], [20.0, 200.0]],
+      )]
+      and sam_results["s1"]["skipped"] == [1]
+      and sam_results["s1"]["skipped_labels"] == ["bad"]
+      and sam_results["s1"]["image_size"] == [600, 400]
+      and sam_results["s2"]["status"] == "ok"
+      and sam_results["s2"]["entries"] == []
+      and sam_results["s2"]["skipped"] == []
+      and len(sam_batch_requests) == 1
+      and sam_batch_requests[0].read().count(b'name="images"') == 1,
+      sam_results)
+
+sam_batch_requests.clear()
+sam_oriented = sam_batch.segment_oriented_batch([
+    {"request_id": "o1", "image_path": str(ms_image),
+     "boxes": [[10, 10, 100, 100]], "labels": ["cat"]},
+])
+check("MobileSAM oriented batch requests oriented mode and canonicalizes",
+      b"oriented" in sam_batch_requests[0].read()
+      and sam_oriented["o1"]["status"] == "ok"
+      and len(sam_oriented["o1"]["entries"]) == 1
+      and len(sam_oriented["o1"]["entries"][0][2]) == 4
+      and sam_oriented["o1"]["entries"][0][2][0] == [200.0, 100.0]
+      and sam_oriented["o1"]["entries"][0][2][1] == [400.0, 100.0],
+      sam_oriented)
+
+# Prompt OBB batch.
+obb_batch_requests = []
+
+
+def obb_batch_handler(request):
+    obb_batch_requests.append(request)
+    return httpx.Response(200, json={
+        "api_version": "1", "batch_inference_ms": 80.0,
+        "results": [
+            {"request_id": "p1", "status": "ok", "image_size": [600, 400],
+             "inference_ms": 40.0,
+             "shapes": [{"label": "Boat",
+                         "shape_type": "oriented_rectangle",
+                         "points": [[100, 50], [200, 50], [200, 150],
+                                    [100, 150]]}],
+             "fallback_count": 1, "dropped_count": 0},
+            {"request_id": "p2", "status": "error",
+             "error": {"code": "inference_failed",
+                       "message": "Worker inference failed for this item."}},
+        ],
+    })
+
+
+obb_batch = ri.RemotePromptObbService(
+    cfg, transport=httpx.MockTransport(obb_batch_handler), max_image_side=600,
+)
+obb_results = obb_batch.run_batch([
+    {"request_id": "p1", "image_path": str(obb_image)},
+    {"request_id": "p2", "image_path": str(obb_image)},
+], ["Boat", "Person"], threshold=0.4, min_mask_score=0.2,
+    fallback_box=True)
+check("Prompt OBB batch returns shapes, counts and isolated item error",
+      list(obb_results) == ["p1", "p2"]
+      and obb_results["p1"]["status"] == "ok"
+      and len(obb_results["p1"]["shapes"]) == 1
+      and obb_results["p1"]["shapes"][0]["shape_type"]
+      == "oriented_rectangle"
+      and obb_results["p1"]["fallback_count"] == 1
+      and obb_results["p1"]["dropped_count"] == 0
+      and obb_results["p2"]["status"] == "error"
+      and obb_results["p2"]["error"]["code"] == "inference_failed"
+      and len(obb_batch_requests) == 1,
+      obb_results)
+
+# YOLO-E batch.
+yoloe_batch_requests = []
+
+
+def yoloe_batch_handler(request):
+    yoloe_batch_requests.append(request)
+    return httpx.Response(200, json={
+        "api_version": "1", "batch_inference_ms": 60.0,
+        "results": [
+            {"request_id": "y1", "status": "ok", "image_size": [600, 400],
+             "inference_ms": 25.0,
+             "shapes": [{"label": "person", "shape_type": "polygon",
+                         "points": [[10, 10], [100, 10], [100, 100]]}]},
+            {"request_id": "y2", "status": "ok", "image_size": [600, 400],
+             "inference_ms": 25.0, "shapes": []},
+        ],
+    })
+
+
+yoloe_batch = ri.RemoteYOLOEService(
+    yoloe_cfg, "/models/yoloe-26s-seg.pt",
+    transport=httpx.MockTransport(yoloe_batch_handler), max_image_side=600,
+)
+yoloe_batch.prepare(["person"])
+yoloe_results = yoloe_batch.predict_batch([
+    {"request_id": "y1", "image_path": str(yoloe_image)},
+    {"request_id": "y2", "image_path": str(yoloe_image)},
+])
+check("YOLO-E batch returns rescaled shapes and timing",
+      list(yoloe_results) == ["y1", "y2"]
+      and yoloe_results["y1"]["status"] == "ok"
+      and yoloe_results["y1"]["shapes"] == [{
+          "label": "person",
+          "points": [[20.0, 20.0], [200.0, 20.0], [200.0, 200.0]],
+          "group_id": None, "description": "", "shape_type": "polygon",
+          "flags": {}, "mask": None,
+      }]
+      and yoloe_results["y2"]["status"] == "ok"
+      and yoloe_results["y2"]["shapes"] == []
+      and yoloe_results["y1"]["timing"]["server_inference_ms"] == 25.0
+      and yoloe_batch.last_batch_timing["ok"] == 2
+      and yoloe_batch.last_batch_timing["failed"] == 0
+      and yoloe_batch.last_batch_timing["images"] == 2
+      and len(yoloe_batch_requests) == 1,
+      (yoloe_results, yoloe_batch.last_batch_timing))
+
+# MobileSAM worker indices use the caller's original box index space.
+sam_original_index = ri.RemoteMobileSAMService(
+    ms_cfg,
+    transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+        "api_version": "1", "image_size": [600, 400],
+        "results": [{"index": 2, "label": "Car", "score": 0.9,
+                     "points": [[10, 10], [100, 10], [100, 100],
+                                [10, 100]]}],
+        "skipped": [0],
+        "inference_ms": 5.0,
+    })),
+    max_image_side=600,
+)
+orig_entries = sam_original_index.segment_labeled(
+    str(ms_image), ms_boxes, ms_labels, min_score=0.0,
+)
+check("MobileSAM maps original-index results and skipped entries",
+      orig_entries == [(
+          2, "Car",
+          [[20.0, 20.0], [200.0, 20.0], [200.0, 200.0], [20.0, 200.0]],
+      )]
+      and sam_original_index.last_skipped == [0, 1]
+      and sam_original_index.last_skipped_labels
+      == ["Degenerate", "Person"],
+      (orig_entries, sam_original_index.last_skipped,
+       sam_original_index.last_skipped_labels))
+sam_original_index.unload()
+
+# ------------------------------------------------- controlled concurrency
+expect_raises("max_in_flight below 1 is rejected", ri.RemoteConfigError,
+              lambda: ri.RemoteInferenceClient(
+                  ri.RemoteConfig(url="https://x", max_in_flight=0),
+              ))
+expect_raises("max_in_flight above the limit is rejected",
+              ri.RemoteConfigError,
+              lambda: ri.RemoteInferenceClient(
+                  ri.RemoteConfig(url="https://x", max_in_flight=5),
+              ))
+
+import threading
+import time as _time
+
+
+def _concurrency_probe(max_in_flight, callers=4):
+    state = {"active": 0, "peak": 0, "done": 0}
+    lock = threading.Lock()
+    start = threading.Barrier(callers)
+
+    def handler(request):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        _time.sleep(0.05)
+        with lock:
+            state["active"] -= 1
+        return httpx.Response(200, json={"status": "ok"})
+
+    with ri.RemoteInferenceClient(
+        ri.RemoteConfig(url="https://x", max_in_flight=max_in_flight),
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        results = []
+
+        def worker():
+            start.wait()
+            try:
+                results.append(client.health().get("status"))
+            except Exception as exc:
+                results.append(type(exc).__name__)
+
+        threads = [threading.Thread(target=worker) for _ in range(callers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    return state["peak"], results
+
+
+peak1, results1 = _concurrency_probe(1)
+check("default max_in_flight=1 serializes shared-client requests",
+      peak1 == 1 and results1 == ["ok"] * 4, (peak1, results1))
+peak2, results2 = _concurrency_probe(2)
+check("max_in_flight=2 allows two but not all four concurrent requests",
+      peak2 == 2 and results2 == ["ok"] * 4, (peak2, results2))
+peak4, results4 = _concurrency_probe(4, callers=4)
+check("max_in_flight=4 allows four concurrent requests",
+      peak4 == 4 and results4 == ["ok"] * 4, (peak4, results4))
 
 print()
 if failures:

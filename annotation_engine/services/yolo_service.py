@@ -20,6 +20,7 @@ from annotation_engine.services.device import (
     DEVICE_AUTO,
     DEVICE_CPU,
     describe_device,
+    is_remote_device,
     resolve_device,
     ultralytics_device,
 )
@@ -97,6 +98,11 @@ class YOLOService:
             device: Inference device preference (``auto``, ``cpu``, ``cuda:0``…).
                 Resolved once here so a run cannot change device mid-flight.
         """
+        if is_remote_device(device):
+            raise ValueError(
+                "Remote inference is not supported for custom YOLO; "
+                "use a local device."
+            )
         self.model_path = str(model_path)
         self.device_preference = device
         self.device = resolve_device(device)

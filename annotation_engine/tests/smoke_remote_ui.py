@@ -192,6 +192,44 @@ check("local payload does not include remote settings",
       "remote_url" not in local_payload and "remote_token" not in local_payload,
       local_payload)
 
+# Performance panel defaults and payload fields.
+dialog.device_combo.setCurrentIndex(remote_index)
+app.processEvents()
+check("remote advanced performance panel is collapsed by default",
+      dialog.remote_advanced_panel.isHidden()
+      and not dialog.remote_advanced_toggle.isChecked())
+check("remote performance controls default to safe values",
+      dialog.remote_batch_size_spin.value() == 4
+      and dialog.remote_prefetch_spin.value() == 2
+      and dialog.remote_inflight_spin.value() == 1
+      and dialog.remote_size_spin.value() == 1024
+      and not dialog.remote_fp16_check.isChecked(),
+      dialog.remotePerformanceSettings())
+dialog.remote_advanced_toggle.setChecked(True)
+check("toggling advanced shows the remote performance panel",
+      not dialog.remote_advanced_panel.isHidden())
+perf_payload = dialog._payload({"prompts": ["cat"]})
+check("remote payload includes performance fields",
+      perf_payload.get("batch_size") == 4
+      and perf_payload.get("prefetch") == 2
+      and perf_payload.get("max_in_flight") == 1
+      and perf_payload.get("max_image_side") == 1024
+      and perf_payload.get("use_amp") is False,
+      perf_payload)
+dialog.remote_batch_size_spin.setValue(2)
+dialog.remote_prefetch_spin.setValue(1)
+dialog.remote_inflight_spin.setValue(2)
+dialog.remote_size_spin.setValue(640)
+dialog.remote_fp16_check.setChecked(True)
+changed_payload = dialog._payload({"prompts": ["cat"]})
+check("changed performance values are included in payload",
+      changed_payload.get("batch_size") == 2
+      and changed_payload.get("prefetch") == 1
+      and changed_payload.get("max_in_flight") == 2
+      and changed_payload.get("max_image_side") == 640
+      and changed_payload.get("use_amp") is True,
+      changed_payload)
+
 # Closing the dialog saves fields even if editingFinished did not fire.
 dialog.device_combo.setCurrentIndex(remote_index)
 dialog.remote_url_edit.setText("https://saved-on-close.example.com")
@@ -215,6 +253,13 @@ check("reopened dialog restores URL and token",
       == "https://saved-on-close.example.com"
       and dialog2.remote_token_edit.text() == "close-token",
       (dialog2.remote_url_edit.text(), dialog2.remote_token_edit.text()))
+check("reopened dialog restores performance settings",
+      dialog2.remote_batch_size_spin.value() == 2
+      and dialog2.remote_prefetch_spin.value() == 1
+      and dialog2.remote_inflight_spin.value() == 2
+      and dialog2.remote_size_spin.value() == 640
+      and dialog2.remote_fp16_check.isChecked(),
+      dialog2.remotePerformanceSettings())
 dialog2.done(0)
 
 print()

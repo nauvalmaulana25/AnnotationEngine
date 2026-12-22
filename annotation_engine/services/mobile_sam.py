@@ -17,6 +17,7 @@ from annotation_engine.services.device import (
     DEVICE_AUTO,
     DEVICE_CPU,
     describe_device,
+    is_remote_device,
     resolve_device,
     ultralytics_device,
 )
@@ -109,6 +110,11 @@ class MobileSAMService:
             device: Inference device preference (``auto``, ``cpu``, ``cuda:0``…).
                 Resolved once here so a run cannot change device mid-flight.
         """
+        if is_remote_device(device):
+            raise ValueError(
+                "Remote inference uses RemoteMobileSAMService, not the "
+                "local MobileSAM service."
+            )
         self.model_path = str(model_path or mobile_sam_path())
         self.auto_download = auto_download
         self.device_preference = device

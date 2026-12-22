@@ -137,12 +137,16 @@ expect_raises("DINOv2 factory refuses remote", ri.RemoteConfigError,
 _orig_run_job = window._runBackgroundJob
 
 
+_captured_results = []
+
+
 def run_now(job_type, worker, on_done, on_error, *, title):
     try:
         result = worker(progress_callback=lambda percent, message: None)
     except Exception as exc:
         on_error(str(exc))
         return "test-job"
+    _captured_results.append(result)
     on_done(result)
     return "test-job"
 
@@ -153,10 +157,42 @@ class FakeRemoteDino:
     device_description = "Remote GPU (Colab / API)"
     def __init__(self):
         self.paths = []
+        self.encoded_flags = []
+        self.batch_sizes = []
         self.unloaded = False
-    def detect(self, image_path, prompts, threshold=0.3, progress_callback=None):
-        self.paths.append(str(image_path))
-        return [{"label": "cat", "score": 0.9, "box": [1, 2, 20, 30]}]
+        self.last_timing = None
+    def detect(self, image_path, prompts, threshold=0.3,
+               progress_callback=None, *, encoded=None):
+        raise AssertionError("remote Grounding DINO should use detect_batch")
+    def detect_batch(self, items, prompts, threshold=0.3,
+                     progress_callback=None):
+        self.batch_sizes.append(len(items))
+        results = {}
+        timing = {
+            "encode_ms": 2.0,
+            "http_ms": 20.0,
+            "server_inference_ms": 15.0,
+            "transfer_ms": 5.0,
+            "rescale_ms": 1.0,
+            "total_ms": 23.0,
+        }
+        for item in items:
+            self.paths.append(str(item.get("image_path", "")))
+            self.encoded_flags.append(item.get("encoded") is not None)
+            results[item["request_id"]] = {
+                "status": "ok",
+                "request_id": item["request_id"],
+                "detections": [{
+                    "label": "cat", "score": 0.9,
+                    "box": [1, 2, 20, 30],
+                }],
+                "image_size": [600, 400],
+                "inference_ms": 15.0,
+                "timing": dict(timing),
+            }
+        if progress_callback:
+            progress_callback(100, f"Found {len(items)} objects")
+        return results
     def unload(self):
         self.unloaded = True
 
@@ -224,8 +260,34 @@ check("remote Grounding DINO skips local thread/memory helpers",
       (_thread_calls, _memory_calls, _idle_calls))
 check("remote Grounding DINO processes images",
       len(fake_dino.paths) == 2, fake_dino.paths)
+check("remote Grounding DINO receives prefetched encoded images",
+      fake_dino.encoded_flags == [True, True], fake_dino.encoded_flags)
+check("remote Grounding DINO sends one batch for two images",
+      fake_dino.batch_sizes == [2], fake_dino.batch_sizes)
 check("remote Grounding DINO unloads client after run",
       fake_dino.unloaded)
+_remote_results = [
+    r for r in _captured_results
+    if isinstance(r, dict) and r.get("remote_timing")
+]
+_remote_dino = _remote_results[-1]["remote_timing"] if _remote_results else None
+check("remote Grounding DINO result aggregates timing",
+      _remote_dino is not None
+      and _remote_dino["images"] == 2
+      and _remote_dino["successful"] == 2
+      and _remote_dino["failed"] == 0
+      and _remote_dino["encode_ms"] == 4.0
+      and _remote_dino["http_ms"] == 40.0
+      and _remote_dino["server_inference_ms"] == 30.0
+      and _remote_dino["transfer_ms"] == 10.0
+      and _remote_dino["rescale_ms"] == 2.0
+      and _remote_dino["total_ms"] == 46.0,
+      _remote_dino)
+check("remote status includes timing summary",
+      "remote 2/2 ok" in (window.status_bar.currentMessage() or "")
+      and "avg/img total" in (window.status_bar.currentMessage() or "")
+      and "server" in (window.status_bar.currentMessage() or ""),
+      window.status_bar.currentMessage())
 check("engine run stores remote device without URL or token",
       captured_configs
       and captured_configs[0][1].get("device") == "remote"
@@ -260,12 +322,29 @@ class FakeRemoteSam:
     device_description = "Remote GPU (Colab / API)"
     last_skipped_labels = []
     def __init__(self):
-        self.calls = []
+        self.batch_calls = []
         self.unloaded = False
-    def segment_labeled(self, image_path, boxes, labels, report=None,
-                        min_score=0.0):
-        self.calls.append((image_path, boxes, labels, min_score))
-        return [(0, "cat", [[11, 11], [70, 11], [70, 70], [11, 70]])]
+    def segment_labeled_batch(self, items, min_score=0.0,
+                              progress_callback=None):
+        self.batch_calls.append((len(items), min_score))
+        timing = {
+            "encode_ms": 2.0, "http_ms": 10.0, "server_inference_ms": 8.0,
+            "transfer_ms": 2.0, "rescale_ms": 1.0, "total_ms": 13.0,
+        }
+        return {
+            item["request_id"]: {
+                "status": "ok",
+                "request_id": item["request_id"],
+                "entries": [(0, "cat",
+                             [[11, 11], [70, 11], [70, 70], [11, 70]])],
+                "skipped": [],
+                "skipped_labels": [],
+                "image_size": [600, 400],
+                "inference_ms": 8.0,
+                "timing": dict(timing),
+            }
+            for item in items
+        }
     def unload(self):
         self.unloaded = True
 
@@ -293,8 +372,8 @@ check("remote MobileSAM receives config and unloads after run",
       and sam_factory_calls[0][1] is not None
       and sam_factory_calls[0][1].token == token
       and fake_sam.unloaded
-      and len(fake_sam.calls) == 1,
-      (sam_factory_calls, fake_sam.unloaded, fake_sam.calls))
+      and fake_sam.batch_calls == [(1, 0.0)],
+      (sam_factory_calls, fake_sam.unloaded, fake_sam.batch_calls))
 
 # ------------------------------------------------------ YOLO-E remote
 class FakeRemoteYoloe:
@@ -302,13 +381,28 @@ class FakeRemoteYoloe:
     def __init__(self):
         self.prepared = []
         self.predicted = []
+        self.batch_calls = []
         self.unloaded = False
     def prepare(self, prompts, report=None):
         self.prepared.append(list(prompts))
         return {"prompts": list(prompts)}
-    def predict(self, image_path, labels, conf, iou, output, report=None):
-        self.predicted.append((image_path, conf, iou, output))
-        return []
+    def predict_batch(self, items, labels=None, conf=0.25, iou=0.45,
+                      output="polygon", progress_callback=None):
+        self.batch_calls.append((len(items), conf, iou, output))
+        results = {}
+        for item in items:
+            self.predicted.append((item.get("request_id"), conf, iou, output))
+            results[item["request_id"]] = {
+                "status": "ok",
+                "request_id": item["request_id"],
+                "shapes": [],
+                "timing": {
+                    "encode_ms": 1.0, "http_ms": 8.0,
+                    "server_inference_ms": 6.0, "transfer_ms": 2.0,
+                    "rescale_ms": 1.0, "total_ms": 10.0,
+                },
+            }
+        return results
     def unload(self):
         self.unloaded = True
 
@@ -341,8 +435,10 @@ check("remote YOLO-E text uses remote factory and unloads",
       and yoloe_factory_calls[0][2] is not None
       and fake_yoloe.prepared == [["cat"]]
       and fake_yoloe.unloaded
+      and fake_yoloe.batch_calls == [(2, 0.25, 0.45, "polygon")]
       and len(fake_yoloe.predicted) == 2,
-      (yoloe_factory_calls, fake_yoloe.prepared, fake_yoloe.unloaded))
+      (yoloe_factory_calls, fake_yoloe.prepared, fake_yoloe.unloaded,
+       fake_yoloe.batch_calls))
 check("remote YOLO-E visual mode is rejected before a job",
       any("text prompts only" in text for _, text in _messages),
       _messages)
@@ -357,22 +453,34 @@ class FakeRemoteObb:
         self.unloaded = False
         self.device_description = "Remote GPU (Colab / API)"
         remote_obb_calls.append(("init", config))
-    def run(self, image_path, prompts, threshold=0.3, min_mask_score=0.0,
-            fallback_box=True, progress_callback=None):
+    def run_batch(self, items, prompts, threshold=0.3, min_mask_score=0.0,
+                  fallback_box=True, progress_callback=None):
         remote_obb_calls.append((
-            "run", str(image_path), list(prompts), threshold,
+            "run_batch", len(items), list(prompts), threshold,
             min_mask_score, fallback_box,
         ))
-        return {
-            "shapes": [{
-                "label": "cat",
-                "points": [[10.0, 10.0], [50.0, 10.0], [50.0, 50.0], [10.0, 50.0]],
-                "group_id": None, "description": "",
-                "shape_type": "oriented_rectangle", "flags": {}, "mask": None,
-            }],
-            "fallback_count": 1,
-            "dropped_count": 0,
-        }
+        results = {}
+        for item in items:
+            results[item["request_id"]] = {
+                "status": "ok",
+                "request_id": item["request_id"],
+                "shapes": [{
+                    "label": "cat",
+                    "points": [[10.0, 10.0], [50.0, 10.0], [50.0, 50.0],
+                               [10.0, 50.0]],
+                    "group_id": None, "description": "",
+                    "shape_type": "oriented_rectangle", "flags": {},
+                    "mask": None,
+                }],
+                "fallback_count": 1,
+                "dropped_count": 0,
+                "timing": {
+                    "encode_ms": 1.0, "http_ms": 12.0,
+                    "server_inference_ms": 10.0, "transfer_ms": 2.0,
+                    "rescale_ms": 1.0, "total_ms": 14.0,
+                },
+            }
+        return results
     def unload(self):
         self.unloaded = True
 
@@ -399,9 +507,9 @@ window.localGroundingDinoService = orig_dino_factory2
 window.mobileSamService = orig_sam_factory2
 window._runBackgroundJob = _orig_run_job
 mw_auto.RemotePromptObbService = orig_remote_obb
-check("remote Prompt OBB uses combined adapter once per image",
-      [entry[0] for entry in remote_obb_calls]
-      == ["init", "run", "run"]
+check("remote Prompt OBB uses combined batch adapter per chunk",
+      [entry[0] for entry in remote_obb_calls] == ["init", "run_batch"]
+      and remote_obb_calls[1][1] == 2
       and remote_obb_calls[1][3] == 0.4
       and remote_obb_calls[1][4] == 0.2
       and remote_obb_calls[1][5] is True,

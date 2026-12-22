@@ -1,4 +1,4 @@
-"""Remote GPU worker for AnnotationEngine (Google Colab / FastAPI).
+"""Remote GPU worker for AnnotationEngine (Google Colab / Kaggle / generic Linux GPU / FastAPI).
 
 Stateless HTTP compute service: receives one compressed image plus JSON
 parameters per request, runs the selected model on the worker GPU, and
@@ -14,6 +14,7 @@ Security: every endpoint requires ``Authorization: Bearer <token>`` unless
 ``WORKER_ALLOW_ANONYMOUS_LOCALHOST=1`` is set and the caller is on loopback.
 """
 import hmac
+import inspect
 import io
 import json
 import logging
@@ -39,6 +40,9 @@ DEFAULT_MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 DEFAULT_MAX_PIXELS = 40_000_000
 MAX_PROMPTS = 64
 MAX_BOXES = 200
+MAX_BATCH_SIZE = 4
+# Upper bound for opt-in GPU inference concurrency; default remains 1.
+MAX_GPU_CONCURRENCY = 4
 
 
 # --------------------------------------------------------------------------
@@ -56,6 +60,7 @@ class WorkerSettings:
     max_pixels: int = DEFAULT_MAX_PIXELS
     gpu_name: str = ""
     vram_gb: Optional[float] = None
+    gpu_concurrency: int = 1
 
 
 def settings_from_env() -> WorkerSettings:
@@ -76,6 +81,11 @@ def settings_from_env() -> WorkerSettings:
         )
     except ValueError:
         max_pixels = DEFAULT_MAX_PIXELS
+    try:
+        gpu_concurrency = int(os.environ.get("WORKER_GPU_CONCURRENCY", "1"))
+    except ValueError:
+        gpu_concurrency = 1
+    gpu_concurrency = max(1, min(MAX_GPU_CONCURRENCY, gpu_concurrency))
     return WorkerSettings(
         token=token,
         allow_anonymous_localhost=allow_anon,
@@ -85,6 +95,7 @@ def settings_from_env() -> WorkerSettings:
         device=os.environ.get("WORKER_DEVICE", "cuda:0"),
         max_upload_bytes=max_upload,
         max_pixels=max_pixels,
+        gpu_concurrency=gpu_concurrency,
     )
 
 
@@ -130,7 +141,17 @@ class ModelRegistry:
         self._loaded: Dict[str, Any] = {}
         self._load_locks: Dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
-        self.inference_lock = threading.Lock()
+        try:
+            concurrency = int(getattr(settings, "gpu_concurrency", 1) or 1)
+        except (TypeError, ValueError):
+            concurrency = 1
+        self.gpu_concurrency = max(
+            1, min(MAX_GPU_CONCURRENCY, concurrency)
+        )
+        # A bounded semaphore with default 1 behaves like the original GPU
+        # lock. Higher values are opt-in via WORKER_GPU_CONCURRENCY for
+        # controlled concurrency experiments and require enough VRAM.
+        self.inference_slot = threading.BoundedSemaphore(self.gpu_concurrency)
 
     def loaded_models(self) -> List[str]:
         return sorted(self._loaded)
@@ -362,6 +383,95 @@ def _parse_labels(raw: str) -> List[str]:
     return labels
 
 
+def _parse_batch_manifest(raw: str,
+                          max_items: int = MAX_BATCH_SIZE) -> List[Tuple[str, Mapping]]:
+    """Validate a batch manifest: a bounded list of items with unique ids."""
+    data = _json_list(raw, "items")
+    if not data:
+        raise ApiError(422, "invalid_field", "items must not be empty.")
+    if len(data) > max_items:
+        raise ApiError(
+            422, "batch_too_large",
+            f"At most {max_items} items are allowed per batch.",
+        )
+    entries: List[Tuple[str, Mapping]] = []
+    seen_ids = set()
+    for index, item in enumerate(data):
+        if not isinstance(item, Mapping):
+            raise ApiError(
+                422, "invalid_field", f"Item {index} must be a JSON object."
+            )
+        request_id = item.get("request_id")
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ApiError(
+                422, "invalid_field",
+                f"Item {index} must include a non-empty request_id.",
+            )
+        request_id = request_id.strip()
+        if request_id in seen_ids:
+            raise ApiError(
+                422, "invalid_field",
+                f"Duplicate request_id {request_id!r} in batch.",
+            )
+        seen_ids.add(request_id)
+        entries.append((request_id, item))
+    return entries
+
+
+def _batch_item_prompts(item: Mapping) -> List[str]:
+    if "prompts" not in item:
+        raise ApiError(422, "invalid_field", "Item is missing prompts.")
+    return _parse_prompts(json.dumps(item.get("prompts")))
+
+
+def _batch_item_boxes(item: Mapping) -> List[List[float]]:
+    if "boxes" not in item:
+        raise ApiError(422, "invalid_field", "Item is missing boxes.")
+    return _parse_boxes(json.dumps(item.get("boxes")))
+
+
+def _batch_item_labels(item: Mapping) -> List[str]:
+    if "labels" not in item:
+        return []
+    return _parse_labels(json.dumps(item.get("labels")))
+
+
+def _batch_item_model_name(item: Mapping) -> str:
+    model_name = item.get("model_name")
+    if not isinstance(model_name, str):
+        raise ApiError(422, "invalid_field", "model_name must be a string.")
+    if (
+        not model_name
+        or Path(model_name).name != model_name
+        or not model_name.endswith(".pt")
+        or ".." in model_name
+    ):
+        raise ApiError(
+            422, "invalid_field",
+            "model_name must be a simple .pt filename.",
+        )
+    return model_name
+
+
+def _batch_item_use_amp(item: Mapping) -> bool:
+    value = item.get("use_amp", False)
+    if not isinstance(value, bool):
+        raise ApiError(422, "invalid_field", "use_amp must be a boolean.")
+    return value
+
+
+def _invoke_backend(fn, *args, use_amp: bool = False, **kwargs):
+    """Call a backend function, passing ``use_amp`` only if it supports it."""
+    if use_amp:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "use_amp" in params:
+            return fn(*args, use_amp=True, **kwargs)
+    return fn(*args, **kwargs)
+
+
 async def _read_image(upload: UploadFile, settings: WorkerSettings):
     """Read and validate an uploaded image without touching disk."""
     data = await upload.read(settings.max_upload_bytes + 1)
@@ -403,47 +513,30 @@ class _TransformersGroundingDINO:
         self._processor = None
         self._model = None
         self._device = "cpu"
+        self._load_lock = threading.Lock()
 
     def _ensure(self):
         if self._model is not None:
             return self._model
-        import torch
-        from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+        with self._load_lock:
+            if self._model is not None:
+                return self._model
+            import torch
+            from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
 
-        device = self.settings.device
-        self._processor = AutoProcessor.from_pretrained(self.MODEL_ID)
-        self._model = AutoModelForZeroShotObjectDetection.from_pretrained(
-            self.MODEL_ID
-        )
-        if device.startswith("cuda") and torch.cuda.is_available():
-            self._model.to(device)
-            self._device = device
-        self._model.eval()
-        return self._model
+            device = self.settings.device
+            self._processor = AutoProcessor.from_pretrained(self.MODEL_ID)
+            self._model = AutoModelForZeroShotObjectDetection.from_pretrained(
+                self.MODEL_ID
+            )
+            if device.startswith("cuda") and torch.cuda.is_available():
+                self._model.to(device)
+                self._device = device
+            self._model.eval()
+            return self._model
 
-    def detect(self, image: Image.Image, prompts: List[str], threshold: float):
-        import torch
-
-        model = self._ensure()
-        folded = {p.strip().lower(): p.strip() for p in prompts if p.strip()}
-        if not folded:
-            return []
-        ordered = list(folded.values())
-        text = " ".join(f"{key}." for key in folded)
-        inputs = self._processor(images=image, text=text, return_tensors="pt")
-        inputs = {
-            key: value.to(self._device) if hasattr(value, "to") else value
-            for key, value in inputs.items()
-        }
-        with torch.inference_mode():
-            outputs = model(**inputs)
-        result = self._processor.post_process_grounded_object_detection(
-            outputs,
-            inputs["input_ids"],
-            threshold=threshold,
-            text_threshold=0.25,
-            target_sizes=[(image.height, image.width)],
-        )[0]
+    def _parse_result(self, result, folded: Dict[str, str],
+                      ordered: List[str]) -> List[Dict]:
         detections = []
         boxes = result.get("boxes")
         if boxes is None or len(boxes) == 0:
@@ -476,6 +569,55 @@ class _TransformersGroundingDINO:
             })
         return detections
 
+    def detect_batch(self, images: List[Image.Image], prompts: List[str],
+                     threshold: float, use_amp: bool = False) -> List[List[Dict]]:
+        """Run one forward pass over several images sharing prompts."""
+        import torch
+
+        if not images:
+            return []
+        model = self._ensure()
+        folded = {p.strip().lower(): p.strip() for p in prompts if p.strip()}
+        if not folded:
+            return [[] for _ in images]
+        ordered = list(folded.values())
+        text = " ".join(f"{key}." for key in folded)
+        texts = [text] * len(images)
+        inputs = self._processor(
+            images=images, text=texts, return_tensors="pt", padding=True,
+        )
+        inputs = {
+            key: value.to(self._device) if hasattr(value, "to") else value
+            for key, value in inputs.items()
+        }
+        amp_enabled = bool(
+            use_amp and str(self._device).startswith("cuda")
+            and torch.cuda.is_available()
+        )
+        with torch.inference_mode():
+            with torch.autocast(
+                device_type="cuda", dtype=torch.float16,
+                enabled=amp_enabled,
+            ):
+                outputs = model(**inputs)
+        results = self._processor.post_process_grounded_object_detection(
+            outputs,
+            inputs["input_ids"],
+            threshold=threshold,
+            text_threshold=0.25,
+            target_sizes=[(image.height, image.width) for image in images],
+        )
+        return [
+            self._parse_result(result, folded, ordered)
+            for result in results
+        ]
+
+    def detect(self, image: Image.Image, prompts: List[str], threshold: float,
+               use_amp: bool = False):
+        return self.detect_batch(
+            [image], prompts, threshold, use_amp=use_amp,
+        )[0]
+
 
 class _UltralyticsMobileSAM:
     """MobileSAM mask predictor backed by Ultralytics."""
@@ -484,18 +626,22 @@ class _UltralyticsMobileSAM:
         self.settings = settings
         self._model = None
         self._device = 0 if settings.device.startswith("cuda") else "cpu"
+        self._load_lock = threading.Lock()
 
     def _ensure(self):
         if self._model is not None:
             return self._model
-        from ultralytics import SAM
+        with self._load_lock:
+            if self._model is not None:
+                return self._model
+            from ultralytics import SAM
 
-        model_path = Path(self.settings.models_dir) / "mobile_sam.pt"
-        model_path.parent.mkdir(parents=True, exist_ok=True)
-        self._model = SAM(str(model_path))
-        return self._model
+            model_path = Path(self.settings.models_dir) / "mobile_sam.pt"
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            self._model = SAM(str(model_path))
+            return self._model
 
-    def _predict(self, image, boxes):
+    def _predict(self, image, boxes, use_amp: bool = False):
         import numpy as np
 
         model = self._ensure()
@@ -503,15 +649,17 @@ class _UltralyticsMobileSAM:
         return model.predict(
             source=array, bboxes=[list(b) for b in boxes],
             device=self._device, conf=0.0, verbose=False,
+            half=bool(use_amp and self._device != "cpu"),
         )
 
     def segment(self, image: Image.Image, boxes: List[List[float]],
-                labels: List[str], min_score: float, mode: str):
+                labels: List[str], min_score: float, mode: str,
+                use_amp: bool = False):
         import numpy as np
 
         if not boxes:
             return []
-        results = self._predict(image, boxes)
+        results = self._predict(image, boxes, use_amp=use_amp)
         masks = getattr(results[0], "masks", None) if results else None
         if masks is None or len(masks) == 0:
             return []
@@ -582,34 +730,24 @@ class _UltralyticsYOLOE:
         self._model_name = None
         self._device = 0 if settings.device.startswith("cuda") else "cpu"
         self._classes: List[str] = []
+        self._load_lock = threading.Lock()
 
     def _ensure(self, model_name: str):
         if self._model is not None and self._model_name == model_name:
             return self._model
-        from ultralytics import YOLOE
+        with self._load_lock:
+            if self._model is not None and self._model_name == model_name:
+                return self._model
+            from ultralytics import YOLOE
 
-        model_path = Path(self.settings.models_dir) / model_name
-        model_path.parent.mkdir(parents=True, exist_ok=True)
-        self._model = YOLOE(str(model_path))
-        self._model_name = model_name
-        self._classes = []
-        return self._model
+            model_path = Path(self.settings.models_dir) / model_name
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            self._model = YOLOE(str(model_path))
+            self._model_name = model_name
+            self._classes = []
+            return self._model
 
-    def predict(self, image: Image.Image, model_name: str, prompts: List[str],
-                conf: float, iou: float, output: str):
-        import numpy as np
-
-        model = self._ensure(model_name)
-        if self._classes != prompts:
-            model.set_classes(prompts)
-            self._classes = list(prompts)
-        results = model.predict(
-            source=np.array(image), conf=conf, iou=iou,
-            device=self._device, verbose=False,
-        )
-        if not results:
-            return []
-        result = results[0]
+    def _shapes_from_result(self, result, output: str) -> List[Dict]:
         shapes = []
         boxes = getattr(result, "boxes", None)
         masks = getattr(result, "masks", None)
@@ -638,6 +776,36 @@ class _UltralyticsYOLOE:
                            [float(box[2]), float(box[3])]],
             })
         return shapes
+
+    def predict_batch(self, images: List[Image.Image], model_name: str,
+                      prompts: List[str], conf: float, iou: float,
+                      output: str, use_amp: bool = False) -> List[List[Dict]]:
+        """Run one YOLO-E predict call over images sharing model and prompts."""
+        import numpy as np
+
+        if not images:
+            return []
+        model = self._ensure(model_name)
+        if self._classes != prompts:
+            model.set_classes(prompts)
+            self._classes = list(prompts)
+        results = model.predict(
+            source=[np.array(image) for image in images],
+            conf=conf, iou=iou, device=self._device, verbose=False,
+            half=bool(use_amp and self._device != "cpu"),
+        )
+        return [
+            self._shapes_from_result(result, output)
+            for result in (results or [])
+        ]
+
+    def predict(self, image: Image.Image, model_name: str, prompts: List[str],
+                conf: float, iou: float, output: str,
+                use_amp: bool = False):
+        return self.predict_batch(
+            [image], model_name, prompts, conf, iou, output,
+            use_amp=use_amp,
+        )[0]
 
 
 # --------------------------------------------------------------------------
@@ -729,35 +897,15 @@ def create_app(settings: Optional[WorkerSettings] = None,
             )
         raise ApiError(401, "unauthorized", "Invalid or missing bearer token.")
 
-    # ---------------------------------------------------------- endpoints
-    @app.get("/health")
-    def health(request: Request, _: None = Depends(require_auth)):
+    # ---------------------------------------------------------- per-model work
+    def _error_item(request_id, code, message):
         return {
-            "status": "ok",
-            "api_version": API_VERSION,
-            "device": settings.device,
-            "gpu_name": settings.gpu_name,
-            "vram_gb": settings.vram_gb,
-            "loaded_models": registry.loaded_models(),
+            "request_id": request_id,
+            "status": "error",
+            "error": {"code": code, "message": message},
         }
 
-    @app.post("/v1/grounding-dino/detect")
-    async def grounding_dino_detect(
-        request: Request,
-        image: UploadFile = File(...),
-        prompts: str = Form(...),
-        threshold: float = Form(0.3),
-        _: None = Depends(require_auth),
-    ):
-        prompt_list = _parse_prompts(prompts)
-        threshold_value = _finite_float(threshold, "threshold", 0.0, 1.0)
-        img, width, height = await _read_image(image, settings)
-        started = time.perf_counter()
-        backend = registry.get("grounding_dino")
-        with registry.inference_lock:
-            raw = backend.detect(img, prompt_list, threshold_value)
-        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        img.close()
+    def _convert_grounding_dino(raw, width, height):
         detections = []
         for item in raw or []:
             if not isinstance(item, Mapping):
@@ -779,30 +927,109 @@ def create_app(settings: Optional[WorkerSettings] = None,
                 "score": max(0.0, min(1.0, score)),
                 "box": box,
             })
+        return detections
+
+    def _run_grounding_dino(img, width, height, prompt_list, threshold_value,
+                            use_amp=False):
+        started = time.perf_counter()
+        backend = registry.get("grounding_dino")
+        with registry.inference_slot:
+            raw = _invoke_backend(
+                backend.detect, img, prompt_list, threshold_value,
+                use_amp=use_amp,
+            )
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return {
-            "api_version": API_VERSION,
-            "detections": detections,
+            "detections": _convert_grounding_dino(raw, width, height),
             "image_size": [width, height],
             "inference_ms": elapsed_ms,
         }
 
-    @app.post("/v1/mobile-sam/segment")
-    async def mobile_sam_segment(
-        request: Request,
-        image: UploadFile = File(...),
-        boxes: str = Form(...),
-        labels: str = Form("[]"),
-        min_score: float = Form(0.0),
-        mode: str = Form("polygon"),
-        _: None = Depends(require_auth),
-    ):
-        if mode not in ("polygon", "oriented"):
-            raise ApiError(422, "invalid_field", "mode must be polygon or oriented.")
-        box_list = _parse_boxes(boxes)
-        label_list = _parse_labels(labels)
-        score_floor = _finite_float(min_score, "min_score", 0.0, 1.0)
-        img, width, height = await _read_image(image, settings)
+    def _run_grounding_dino_batch(valid_items):
+        """Run homogeneous items via the model's batch API when available.
 
+        Items sharing prompts and threshold are sent in one backend call under
+        the GPU lock. Any batch-level failure falls back to per-item calls so
+        a single bad image cannot fail the whole group.
+        """
+        results: Dict[int, Dict] = {}
+        groups: Dict[Tuple, List[Dict]] = {}
+        for item in valid_items:
+            key = (
+                tuple(item["prompts"]), item["threshold"],
+                bool(item.get("use_amp")),
+            )
+            groups.setdefault(key, []).append(item)
+        for (prompts_tuple, threshold_value, use_amp_value), group in groups.items():
+            backend = registry.get("grounding_dino")
+            batch_fn = getattr(backend, "detect_batch", None)
+            if len(group) > 1 and callable(batch_fn):
+                try:
+                    started = time.perf_counter()
+                    with registry.inference_slot:
+                        raws = _invoke_backend(
+                            batch_fn, [entry["img"] for entry in group],
+                            list(prompts_tuple), threshold_value,
+                            use_amp=use_amp_value,
+                        )
+                    elapsed_ms = (
+                        time.perf_counter() - started
+                    ) * 1000.0
+                    if not isinstance(raws, list) or len(raws) != len(group):
+                        raise ValueError(
+                            "batch backend returned the wrong result count"
+                        )
+                    converted = []
+                    for entry, raw in zip(group, raws):
+                        if not isinstance(raw, list):
+                            raise ValueError(
+                                "batch backend returned a non-list result"
+                            )
+                        converted.append(_convert_grounding_dino(
+                            raw, entry["width"], entry["height"],
+                        ))
+                    per_item_ms = round(elapsed_ms / len(group), 2)
+                    for entry, detections in zip(group, converted):
+                        results[entry["index"]] = {
+                            "request_id": entry["request_id"],
+                            "status": "ok",
+                            "detections": detections,
+                            "image_size": [
+                                entry["width"], entry["height"],
+                            ],
+                            "inference_ms": per_item_ms,
+                        }
+                    continue
+                except Exception:
+                    logger.warning(
+                        "Batched Grounding DINO failed; falling back to "
+                        "per-item inference", exc_info=True,
+                    )
+            for entry in group:
+                try:
+                    result = _run_grounding_dino(
+                        entry["img"], entry["width"], entry["height"],
+                        entry["prompts"], entry["threshold"],
+                        use_amp=entry.get("use_amp", False),
+                    )
+                    results[entry["index"]] = {
+                        "request_id": entry["request_id"],
+                        "status": "ok",
+                        **result,
+                    }
+                except Exception:
+                    logger.exception(
+                        "Grounding DINO failed for batch item %s",
+                        entry["request_id"],
+                    )
+                    results[entry["index"]] = _error_item(
+                        entry["request_id"], "inference_failed",
+                        "Worker inference failed for this item.",
+                    )
+        return results
+
+    def _run_mobile_sam(img, width, height, box_list, label_list,
+                        score_floor, mode, use_amp=False):
         usable = []
         skipped = []
         for index, box in enumerate(box_list):
@@ -815,13 +1042,16 @@ def create_app(settings: Optional[WorkerSettings] = None,
         results: List[Dict] = []
         if usable:
             backend = registry.get("mobile_sam")
-            with registry.inference_lock:
-                raw = backend.segment(
+            with registry.inference_slot:
+                raw = _invoke_backend(
+                    backend.segment,
                     img,
                     [box for _i, box in usable],
-                    [label_list[i] if i < len(label_list) else "" for i, _b in usable],
+                    [label_list[i] if i < len(label_list) else ""
+                     for i, _b in usable],
                     score_floor,
                     mode,
+                    use_amp=use_amp,
                 )
             for item in raw or []:
                 if not isinstance(item, Mapping):
@@ -845,42 +1075,32 @@ def create_app(settings: Optional[WorkerSettings] = None,
                 results.append({
                     "index": original_index,
                     "label": str(item.get("label") or ""),
-                    "score": max(0.0, min(1.0, score)) if math.isfinite(score) else 0.0,
+                    "score": max(0.0, min(1.0, score))
+                    if math.isfinite(score) else 0.0,
                     "points": points,
                 })
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        img.close()
         results.sort(key=lambda item: item["index"])
         return {
-            "api_version": API_VERSION,
             "results": results,
             "skipped": sorted(set(skipped)),
             "image_size": [width, height],
             "inference_ms": elapsed_ms,
         }
 
-    @app.post("/v1/prompt-obb/detect")
-    async def prompt_obb_detect(
-        request: Request,
-        image: UploadFile = File(...),
-        prompts: str = Form(...),
-        threshold: float = Form(0.3),
-        min_mask_score: float = Form(0.0),
-        fallback_box: bool = Form(True),
-        _: None = Depends(require_auth),
-    ):
-        prompt_list = _parse_prompts(prompts)
-        threshold_value = _finite_float(threshold, "threshold", 0.0, 1.0)
-        mask_floor = _finite_float(min_mask_score, "min_mask_score", 0.0, 1.0)
-        img, width, height = await _read_image(image, settings)
+    def _run_prompt_obb(img, width, height, prompt_list, threshold_value,
+                        mask_floor, fallback_box, use_amp=False):
         started = time.perf_counter()
         detector = registry.get("grounding_dino")
         segmenter = registry.get("mobile_sam")
         shapes = []
         fallback_count = 0
         dropped_count = 0
-        with registry.inference_lock:
-            raw_detections = detector.detect(img, prompt_list, threshold_value)
+        with registry.inference_slot:
+            raw_detections = _invoke_backend(
+                detector.detect, img, prompt_list, threshold_value,
+                use_amp=use_amp,
+            )
             usable = []
             for item in raw_detections or []:
                 if not isinstance(item, Mapping):
@@ -894,12 +1114,14 @@ def create_app(settings: Optional[WorkerSettings] = None,
                 label = str(raw_label).strip()
                 usable.append((box, label))
             if usable:
-                raw_entries = segmenter.segment(
+                raw_entries = _invoke_backend(
+                    segmenter.segment,
                     img,
                     [box for box, _label in usable],
                     [label for _box, label in usable],
                     mask_floor,
                     "oriented",
+                    use_amp=use_amp,
                 ) or []
                 produced = {}
                 for entry in raw_entries:
@@ -908,7 +1130,9 @@ def create_app(settings: Optional[WorkerSettings] = None,
                     slot = entry.get("index")
                     if not isinstance(slot, int) or not 0 <= slot < len(usable):
                         continue
-                    corners = _normalize_oriented(entry.get("points"), width, height)
+                    corners = _normalize_oriented(
+                        entry.get("points"), width, height,
+                    )
                     if corners is None:
                         continue
                     label = str(entry.get("label") or usable[slot][1])
@@ -917,21 +1141,21 @@ def create_app(settings: Optional[WorkerSettings] = None,
                     if slot in produced:
                         lab, corners = produced[slot]
                         shapes.append({
-                            "label": lab, "shape_type": "oriented_rectangle",
+                            "label": lab,
+                            "shape_type": "oriented_rectangle",
                             "points": corners,
                         })
                     elif fallback_box:
                         shapes.append({
-                            "label": label, "shape_type": "rectangle",
+                            "label": label,
+                            "shape_type": "rectangle",
                             "points": [[box[0], box[1]], [box[2], box[3]]],
                         })
                         fallback_count += 1
                     else:
                         dropped_count += 1
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        img.close()
         return {
-            "api_version": API_VERSION,
             "shapes": shapes,
             "fallback_count": fallback_count,
             "dropped_count": dropped_count,
@@ -939,38 +1163,7 @@ def create_app(settings: Optional[WorkerSettings] = None,
             "inference_ms": elapsed_ms,
         }
 
-    @app.post("/v1/yoloe/predict")
-    async def yoloe_predict(
-        request: Request,
-        image: UploadFile = File(...),
-        model_name: str = Form(...),
-        prompts: str = Form(...),
-        conf: float = Form(0.25),
-        iou: float = Form(0.45),
-        output: str = Form("polygon"),
-        _: None = Depends(require_auth),
-    ):
-        if (
-            not model_name
-            or Path(model_name).name != model_name
-            or not model_name.endswith(".pt")
-            or ".." in model_name
-        ):
-            raise ApiError(422, "invalid_field", "model_name must be a simple .pt filename.")
-        if output not in ("polygon", "rectangle"):
-            raise ApiError(422, "invalid_field", "output must be polygon or rectangle.")
-        prompt_list = _parse_prompts(prompts)
-        conf_value = _finite_float(conf, "conf", 0.0, 1.0)
-        iou_value = _finite_float(iou, "iou", 0.0, 1.0)
-        img, width, height = await _read_image(image, settings)
-        started = time.perf_counter()
-        backend = registry.get("yoloe")
-        with registry.inference_lock:
-            raw = backend.predict(
-                img, model_name, prompt_list, conf_value, iou_value, output,
-            )
-        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        img.close()
+    def _convert_yoloe_shapes(raw, width, height, output):
         shapes = []
         for item in raw or []:
             if not isinstance(item, Mapping):
@@ -988,11 +1181,510 @@ def create_app(settings: Optional[WorkerSettings] = None,
             shapes.append({
                 "label": label, "shape_type": shape_type, "points": points,
             })
+        return shapes
+
+    def _run_yoloe(img, width, height, model_name, prompt_list, conf_value,
+                   iou_value, output, use_amp=False):
+        started = time.perf_counter()
+        backend = registry.get("yoloe")
+        with registry.inference_slot:
+            raw = _invoke_backend(
+                backend.predict,
+                img, model_name, prompt_list, conf_value, iou_value, output,
+                use_amp=use_amp,
+            )
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return {
-            "api_version": API_VERSION,
-            "shapes": shapes,
+            "shapes": _convert_yoloe_shapes(raw, width, height, output),
             "image_size": [width, height],
             "inference_ms": elapsed_ms,
+        }
+
+    def _run_yoloe_batch(valid_items):
+        """Run homogeneous YOLO-E items via batch predict when available."""
+        results: Dict[int, Dict] = {}
+        groups: Dict[Tuple, List[Dict]] = {}
+        for item in valid_items:
+            key = (
+                item["model_name"], tuple(item["prompts"]), item["conf"],
+                item["iou"], item["output"], bool(item.get("use_amp")),
+            )
+            groups.setdefault(key, []).append(item)
+        for (model_name, prompts_tuple, conf_value, iou_value,
+             output, use_amp_value), group in groups.items():
+            backend = registry.get("yoloe")
+            batch_fn = getattr(backend, "predict_batch", None)
+            if len(group) > 1 and callable(batch_fn):
+                try:
+                    started = time.perf_counter()
+                    with registry.inference_slot:
+                        raws = _invoke_backend(
+                            batch_fn, [entry["img"] for entry in group],
+                            model_name, list(prompts_tuple),
+                            conf_value, iou_value, output,
+                            use_amp=use_amp_value,
+                        )
+                    elapsed_ms = (
+                        time.perf_counter() - started
+                    ) * 1000.0
+                    if not isinstance(raws, list) or len(raws) != len(group):
+                        raise ValueError(
+                            "batch backend returned the wrong result count"
+                        )
+                    converted = []
+                    for entry, raw in zip(group, raws):
+                        if not isinstance(raw, list):
+                            raise ValueError(
+                                "batch backend returned a non-list result"
+                            )
+                        converted.append(_convert_yoloe_shapes(
+                            raw, entry["width"], entry["height"], output,
+                        ))
+                    per_item_ms = round(elapsed_ms / len(group), 2)
+                    for entry, shapes in zip(group, converted):
+                        results[entry["index"]] = {
+                            "request_id": entry["request_id"],
+                            "status": "ok",
+                            "shapes": shapes,
+                            "image_size": [
+                                entry["width"], entry["height"],
+                            ],
+                            "inference_ms": per_item_ms,
+                        }
+                    continue
+                except Exception:
+                    logger.warning(
+                        "Batched YOLO-E failed; falling back to per-item "
+                        "inference", exc_info=True,
+                    )
+            for entry in group:
+                try:
+                    result = _run_yoloe(
+                        entry["img"], entry["width"], entry["height"],
+                        entry["model_name"], entry["prompts"],
+                        entry["conf"], entry["iou"], entry["output"],
+                        use_amp=entry.get("use_amp", False),
+                    )
+                    results[entry["index"]] = {
+                        "request_id": entry["request_id"],
+                        "status": "ok",
+                        **result,
+                    }
+                except Exception:
+                    logger.exception(
+                        "YOLO-E failed for batch item %s", entry["request_id"],
+                    )
+                    results[entry["index"]] = _error_item(
+                        entry["request_id"], "inference_failed",
+                        "Worker inference failed for this item.",
+                    )
+        return results
+
+    # ---------------------------------------------------------- endpoints
+    @app.get("/health")
+    def health(request: Request, _: None = Depends(require_auth)):
+        return {
+            "status": "ok",
+            "api_version": API_VERSION,
+            "device": settings.device,
+            "gpu_name": settings.gpu_name,
+            "vram_gb": settings.vram_gb,
+            "gpu_concurrency": registry.gpu_concurrency,
+            "loaded_models": registry.loaded_models(),
+        }
+
+    @app.post("/v1/grounding-dino/detect")
+    async def grounding_dino_detect(
+        request: Request,
+        image: UploadFile = File(...),
+        prompts: str = Form(...),
+        threshold: float = Form(0.3),
+        use_amp: bool = Form(False),
+        _: None = Depends(require_auth),
+    ):
+        prompt_list = _parse_prompts(prompts)
+        threshold_value = _finite_float(threshold, "threshold", 0.0, 1.0)
+        img, width, height = await _read_image(image, settings)
+        try:
+            result = _run_grounding_dino(
+                img, width, height, prompt_list, threshold_value,
+                use_amp=use_amp,
+            )
+        finally:
+            img.close()
+        return {"api_version": API_VERSION, **result}
+
+    @app.post("/v1/grounding-dino/detect-batch")
+    async def grounding_dino_detect_batch(
+        request: Request,
+        images: List[UploadFile] = File(...),
+        items: str = Form(...),
+        _: None = Depends(require_auth),
+    ):
+        entries = _parse_batch_manifest(items)
+        if len(images) != len(entries):
+            raise ApiError(
+                422, "invalid_field",
+                "images and items must have the same number of entries.",
+            )
+        results_by_index: Dict[int, Dict] = {}
+        valid_items: List[Dict] = []
+        opened_images: List[Image.Image] = []
+        batch_started = time.perf_counter()
+        try:
+            for index, (upload, (request_id, item)) in enumerate(
+                zip(images, entries)
+            ):
+                try:
+                    prompt_list = _batch_item_prompts(item)
+                    threshold_value = _finite_float(
+                        item.get("threshold", 0.3), "threshold", 0.0, 1.0,
+                    )
+                    use_amp_value = _batch_item_use_amp(item)
+                    img, width, height = await _read_image(upload, settings)
+                    opened_images.append(img)
+                    valid_items.append({
+                        "index": index,
+                        "request_id": request_id,
+                        "img": img,
+                        "width": width,
+                        "height": height,
+                        "prompts": prompt_list,
+                        "threshold": threshold_value,
+                        "use_amp": use_amp_value,
+                    })
+                except ApiError as exc:
+                    results_by_index[index] = _error_item(
+                        request_id, exc.code, exc.message,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Batch Grounding DINO rejected item %s", request_id,
+                    )
+                    results_by_index[index] = _error_item(
+                        request_id, "inference_failed",
+                        "Worker inference failed for this item.",
+                    )
+            results_by_index.update(
+                _run_grounding_dino_batch(valid_items)
+            )
+            results = [
+                results_by_index.get(index) or _error_item(
+                    entries[index][0], "inference_failed",
+                    "Worker inference failed for this item.",
+                )
+                for index in range(len(entries))
+            ]
+        finally:
+            for img in opened_images:
+                img.close()
+        return {
+            "api_version": API_VERSION,
+            "results": results,
+            "batch_inference_ms": round(
+                (time.perf_counter() - batch_started) * 1000.0, 2,
+            ),
+        }
+
+    @app.post("/v1/mobile-sam/segment")
+    async def mobile_sam_segment(
+        request: Request,
+        image: UploadFile = File(...),
+        boxes: str = Form(...),
+        labels: str = Form("[]"),
+        min_score: float = Form(0.0),
+        mode: str = Form("polygon"),
+        use_amp: bool = Form(False),
+        _: None = Depends(require_auth),
+    ):
+        if mode not in ("polygon", "oriented"):
+            raise ApiError(422, "invalid_field", "mode must be polygon or oriented.")
+        box_list = _parse_boxes(boxes)
+        label_list = _parse_labels(labels)
+        score_floor = _finite_float(min_score, "min_score", 0.0, 1.0)
+        img, width, height = await _read_image(image, settings)
+        try:
+            result = _run_mobile_sam(
+                img, width, height, box_list, label_list, score_floor, mode,
+                use_amp=use_amp,
+            )
+        finally:
+            img.close()
+        return {"api_version": API_VERSION, **result}
+
+    @app.post("/v1/mobile-sam/segment-batch")
+    async def mobile_sam_segment_batch(
+        request: Request,
+        images: List[UploadFile] = File(...),
+        items: str = Form(...),
+        _: None = Depends(require_auth),
+    ):
+        entries = _parse_batch_manifest(items)
+        if len(images) != len(entries):
+            raise ApiError(
+                422, "invalid_field",
+                "images and items must have the same number of entries.",
+            )
+        results = []
+        batch_started = time.perf_counter()
+        for upload, (request_id, item) in zip(images, entries):
+            try:
+                mode = item.get("mode", "polygon")
+                if mode not in ("polygon", "oriented"):
+                    raise ApiError(
+                        422, "invalid_field",
+                        "mode must be polygon or oriented.",
+                    )
+                box_list = _batch_item_boxes(item)
+                label_list = _batch_item_labels(item)
+                score_floor = _finite_float(
+                    item.get("min_score", 0.0), "min_score", 0.0, 1.0,
+                )
+                use_amp_value = _batch_item_use_amp(item)
+                img, width, height = await _read_image(upload, settings)
+                try:
+                    result = _run_mobile_sam(
+                        img, width, height, box_list, label_list,
+                        score_floor, mode, use_amp=use_amp_value,
+                    )
+                finally:
+                    img.close()
+                results.append({
+                    "request_id": request_id, "status": "ok", **result,
+                })
+            except ApiError as exc:
+                results.append({
+                    "request_id": request_id,
+                    "status": "error",
+                    "error": {"code": exc.code, "message": exc.message},
+                })
+            except Exception:
+                logger.exception(
+                    "Batch MobileSAM failed for item %s", request_id,
+                )
+                results.append({
+                    "request_id": request_id,
+                    "status": "error",
+                    "error": {
+                        "code": "inference_failed",
+                        "message": "Worker inference failed for this item.",
+                    },
+                })
+        return {
+            "api_version": API_VERSION,
+            "results": results,
+            "batch_inference_ms": round(
+                (time.perf_counter() - batch_started) * 1000.0, 2,
+            ),
+        }
+
+    @app.post("/v1/prompt-obb/detect")
+    async def prompt_obb_detect(
+        request: Request,
+        image: UploadFile = File(...),
+        prompts: str = Form(...),
+        threshold: float = Form(0.3),
+        min_mask_score: float = Form(0.0),
+        fallback_box: bool = Form(True),
+        use_amp: bool = Form(False),
+        _: None = Depends(require_auth),
+    ):
+        prompt_list = _parse_prompts(prompts)
+        threshold_value = _finite_float(threshold, "threshold", 0.0, 1.0)
+        mask_floor = _finite_float(min_mask_score, "min_mask_score", 0.0, 1.0)
+        img, width, height = await _read_image(image, settings)
+        try:
+            result = _run_prompt_obb(
+                img, width, height, prompt_list, threshold_value,
+                mask_floor, fallback_box, use_amp=use_amp,
+            )
+        finally:
+            img.close()
+        return {"api_version": API_VERSION, **result}
+
+    @app.post("/v1/prompt-obb/detect-batch")
+    async def prompt_obb_detect_batch(
+        request: Request,
+        images: List[UploadFile] = File(...),
+        items: str = Form(...),
+        _: None = Depends(require_auth),
+    ):
+        entries = _parse_batch_manifest(items)
+        if len(images) != len(entries):
+            raise ApiError(
+                422, "invalid_field",
+                "images and items must have the same number of entries.",
+            )
+        results = []
+        batch_started = time.perf_counter()
+        for upload, (request_id, item) in zip(images, entries):
+            try:
+                prompt_list = _batch_item_prompts(item)
+                threshold_value = _finite_float(
+                    item.get("threshold", 0.3), "threshold", 0.0, 1.0,
+                )
+                mask_floor = _finite_float(
+                    item.get("min_mask_score", 0.0),
+                    "min_mask_score", 0.0, 1.0,
+                )
+                fallback_box = item.get("fallback_box", True)
+                if not isinstance(fallback_box, bool):
+                    raise ApiError(
+                        422, "invalid_field", "fallback_box must be a boolean."
+                    )
+                use_amp_value = _batch_item_use_amp(item)
+                img, width, height = await _read_image(upload, settings)
+                try:
+                    result = _run_prompt_obb(
+                        img, width, height, prompt_list, threshold_value,
+                        mask_floor, fallback_box, use_amp=use_amp_value,
+                    )
+                finally:
+                    img.close()
+                results.append({
+                    "request_id": request_id, "status": "ok", **result,
+                })
+            except ApiError as exc:
+                results.append({
+                    "request_id": request_id,
+                    "status": "error",
+                    "error": {"code": exc.code, "message": exc.message},
+                })
+            except Exception:
+                logger.exception(
+                    "Batch Prompt OBB failed for item %s", request_id,
+                )
+                results.append({
+                    "request_id": request_id,
+                    "status": "error",
+                    "error": {
+                        "code": "inference_failed",
+                        "message": "Worker inference failed for this item.",
+                    },
+                })
+        return {
+            "api_version": API_VERSION,
+            "results": results,
+            "batch_inference_ms": round(
+                (time.perf_counter() - batch_started) * 1000.0, 2,
+            ),
+        }
+
+    @app.post("/v1/yoloe/predict")
+    async def yoloe_predict(
+        request: Request,
+        image: UploadFile = File(...),
+        model_name: str = Form(...),
+        prompts: str = Form(...),
+        conf: float = Form(0.25),
+        iou: float = Form(0.45),
+        output: str = Form("polygon"),
+        use_amp: bool = Form(False),
+        _: None = Depends(require_auth),
+    ):
+        if (
+            not model_name
+            or Path(model_name).name != model_name
+            or not model_name.endswith(".pt")
+            or ".." in model_name
+        ):
+            raise ApiError(422, "invalid_field", "model_name must be a simple .pt filename.")
+        if output not in ("polygon", "rectangle"):
+            raise ApiError(422, "invalid_field", "output must be polygon or rectangle.")
+        prompt_list = _parse_prompts(prompts)
+        conf_value = _finite_float(conf, "conf", 0.0, 1.0)
+        iou_value = _finite_float(iou, "iou", 0.0, 1.0)
+        img, width, height = await _read_image(image, settings)
+        try:
+            result = _run_yoloe(
+                img, width, height, model_name, prompt_list,
+                conf_value, iou_value, output, use_amp=use_amp,
+            )
+        finally:
+            img.close()
+        return {"api_version": API_VERSION, **result}
+
+    @app.post("/v1/yoloe/predict-batch")
+    async def yoloe_predict_batch(
+        request: Request,
+        images: List[UploadFile] = File(...),
+        items: str = Form(...),
+        _: None = Depends(require_auth),
+    ):
+        entries = _parse_batch_manifest(items)
+        if len(images) != len(entries):
+            raise ApiError(
+                422, "invalid_field",
+                "images and items must have the same number of entries.",
+            )
+        results_by_index: Dict[int, Dict] = {}
+        valid_items: List[Dict] = []
+        opened_images: List[Image.Image] = []
+        batch_started = time.perf_counter()
+        try:
+            for index, (upload, (request_id, item)) in enumerate(
+                zip(images, entries)
+            ):
+                try:
+                    model_name = _batch_item_model_name(item)
+                    output = item.get("output", "polygon")
+                    if output not in ("polygon", "rectangle"):
+                        raise ApiError(
+                            422, "invalid_field",
+                            "output must be polygon or rectangle.",
+                        )
+                    prompt_list = _batch_item_prompts(item)
+                    conf_value = _finite_float(
+                        item.get("conf", 0.25), "conf", 0.0, 1.0,
+                    )
+                    iou_value = _finite_float(
+                        item.get("iou", 0.45), "iou", 0.0, 1.0,
+                    )
+                    use_amp_value = _batch_item_use_amp(item)
+                    img, width, height = await _read_image(upload, settings)
+                    opened_images.append(img)
+                    valid_items.append({
+                        "index": index,
+                        "request_id": request_id,
+                        "img": img,
+                        "width": width,
+                        "height": height,
+                        "model_name": model_name,
+                        "prompts": prompt_list,
+                        "conf": conf_value,
+                        "iou": iou_value,
+                        "output": output,
+                        "use_amp": use_amp_value,
+                    })
+                except ApiError as exc:
+                    results_by_index[index] = _error_item(
+                        request_id, exc.code, exc.message,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Batch YOLO-E rejected item %s", request_id,
+                    )
+                    results_by_index[index] = _error_item(
+                        request_id, "inference_failed",
+                        "Worker inference failed for this item.",
+                    )
+            results_by_index.update(_run_yoloe_batch(valid_items))
+            results = [
+                results_by_index.get(index) or _error_item(
+                    entries[index][0], "inference_failed",
+                    "Worker inference failed for this item.",
+                )
+                for index in range(len(entries))
+            ]
+        finally:
+            for img in opened_images:
+                img.close()
+        return {
+            "api_version": API_VERSION,
+            "results": results,
+            "batch_inference_ms": round(
+                (time.perf_counter() - batch_started) * 1000.0, 2,
+            ),
         }
 
     return app

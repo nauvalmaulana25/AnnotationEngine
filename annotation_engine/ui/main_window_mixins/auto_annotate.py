@@ -1,9 +1,10 @@
 """Running and applying the auto-annotation models."""
 
 import logging
+import math
 import os
 from contextlib import nullcontext
-from typing import Optional, List
+from typing import Optional, List, Mapping
 from PySide6.QtWidgets import QMessageBox
 from PySide6.QtCore import QSettings
 from annotation_engine.core.database import (
@@ -43,16 +44,116 @@ from annotation_engine.services.device import (
     is_remote_device, maybe_collect_memory,
 )
 from annotation_engine.services.remote_inference import (
-    REMOTE_TOKEN_SETTING_KEY, REMOTE_URL_SETTING_KEY, RemoteAuthError,
-    RemoteConfig, RemoteConfigError, RemoteGroundingDINOService,
+    MAX_BATCH_SIZE as REMOTE_BATCH_SIZE,
+    REMOTE_BATCH_SIZE_SETTING_KEY, REMOTE_FAST_SIZE_SETTING_KEY,
+    REMOTE_FP16_SETTING_KEY, REMOTE_MAX_IN_FLIGHT_SETTING_KEY,
+    REMOTE_PREFETCH_SETTING_KEY,
+    REMOTE_TOKEN_SETTING_KEY, REMOTE_URL_SETTING_KEY, ImagePrefetcher,
+    RemoteAuthError, RemoteConfig, RemoteConfigError,
+    RemoteGroundingDINOService, RemoteImageError, RemoteInferenceError,
     RemoteMobileSAMService, RemotePromptObbService, RemoteYOLOEService,
-    normalize_server_url,
+    normalize_server_url, prepare_image,
 )
 
 logger = logging.getLogger(__name__)
 
+# Timing fields recorded per remote image (all milliseconds).
+_REMOTE_TIMING_FIELDS = (
+    "encode_ms", "http_ms", "server_inference_ms", "transfer_ms",
+    "rescale_ms", "total_ms",
+)
+
+
+def _newRemoteTelemetry() -> dict:
+    """Create an empty per-job remote timing aggregate."""
+    telemetry = {"images": 0, "successful": 0, "failed": 0}
+    for field in _REMOTE_TIMING_FIELDS:
+        telemetry[field] = 0.0
+    return telemetry
+
+
+def _recordRemoteOutcome(telemetry, *, ok: bool, timing=None) -> None:
+    """Fold one remote image outcome (and its timing, if any) into totals."""
+    if telemetry is None:
+        return
+    telemetry["images"] += 1
+    if ok:
+        telemetry["successful"] += 1
+    else:
+        telemetry["failed"] += 1
+    if not isinstance(timing, dict):
+        return
+    for field in _REMOTE_TIMING_FIELDS:
+        try:
+            value = float(timing.get(field, 0.0))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value) and value > 0:
+            telemetry[field] += value
+
+
+def _remoteTimingSummary(telemetry) -> str:
+    """Short human-readable per-job summary; empty when nothing ran."""
+    if not isinstance(telemetry, dict) or not telemetry.get("images"):
+        return ""
+    images = int(telemetry.get("images") or 0)
+    successful = int(telemetry.get("successful") or 0)
+    failed = int(telemetry.get("failed") or 0)
+    count = max(1, successful)
+
+    def avg_seconds(field: str) -> float:
+        try:
+            return float(telemetry.get(field) or 0.0) / count / 1000.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    return (
+        f"remote {successful}/{images} ok, {failed} failed; "
+        f"avg/img total {avg_seconds('total_ms'):.2f}s "
+        f"(server {avg_seconds('server_inference_ms'):.2f}s, "
+        f"network {avg_seconds('transfer_ms'):.2f}s, "
+        f"encode {avg_seconds('encode_ms'):.2f}s, "
+        f"rescale {avg_seconds('rescale_ms'):.2f}s)"
+    )
+
+
+def _build_remote_prefetcher(remote_config, resolved):
+    """Create a prefetcher only when configured and allowed; else ``None``."""
+    if remote_config is None:
+        return None
+    try:
+        count = int(remote_config.prefetch)
+    except (TypeError, ValueError):
+        count = 2
+    if count <= 0:
+        return None
+    return ImagePrefetcher(
+        [task["image_path"] for task in resolved],
+        max_side=remote_config.max_image_side,
+        max_prefetch=count,
+    )
+
+
+def _take_remote_image(prefetcher, task, remote_config):
+    """Return the next encoded image, preparing inline when prefetch is off."""
+    if prefetcher is not None:
+        return prefetcher.take()
+    return prepare_image(
+        task["image_path"], max_side=remote_config.max_image_side,
+    )
+
 
 class AutoAnnotateMixin:
+
+    def _appendRemoteTimingToStatus(self, result: dict, timeout: int = 10000):
+        """Append the remote timing summary to the current status message."""
+        note = _remoteTimingSummary((result or {}).get("remote_timing"))
+        if not note or getattr(self, "status_bar", None) is None:
+            return
+        current = self.status_bar.currentMessage() or ""
+        self.status_bar.showMessage(
+            f"{current}; {note}" if current else note, timeout,
+        )
 
     # Auto-annotate
     def showAutoAnnotate(
@@ -150,7 +251,7 @@ class AutoAnnotateMixin:
             return ""
 
     def _remoteInferenceConfig(self, options: Optional[dict] = None) -> RemoteConfig:
-        """Build connection settings from run options or QSettings."""
+        """Build connection and performance settings from options/QSettings."""
         options = options or {}
         url = options.get("remote_url")
         if url is None:
@@ -158,7 +259,49 @@ class AutoAnnotateMixin:
         token = options.get("remote_token")
         if token is None:
             token = self._remoteTokenFromSettings()
-        return RemoteConfig(url=str(url or ""), token=str(token or ""))
+
+        settings = QSettings()
+
+        def pick_int(option_key, setting_key, default, low, high):
+            raw = options.get(option_key)
+            if raw is None:
+                raw = settings.value(setting_key, default)
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                value = default
+            return max(low, min(high, value))
+
+        perf = {
+            "max_in_flight": pick_int(
+                "remote_max_in_flight", REMOTE_MAX_IN_FLIGHT_SETTING_KEY,
+                1, 1, 4,
+            ),
+            "batch_size": pick_int(
+                "batch_size", REMOTE_BATCH_SIZE_SETTING_KEY,
+                4, 1, 4,
+            ),
+            "prefetch": pick_int(
+                "prefetch", REMOTE_PREFETCH_SETTING_KEY, 2, 0, 4,
+            ),
+            "max_image_side": pick_int(
+                "max_image_side", REMOTE_FAST_SIZE_SETTING_KEY,
+                1024, 256, 2048,
+            ),
+        }
+        raw_amp = options.get("use_amp")
+        if raw_amp is None:
+            raw_amp = settings.value(REMOTE_FP16_SETTING_KEY, "0")
+        if isinstance(raw_amp, str):
+            use_amp = raw_amp.strip().lower() in ("1", "true", "yes")
+        else:
+            use_amp = bool(raw_amp)
+        return RemoteConfig(
+            url=str(url or ""),
+            token=str(token or ""),
+            use_amp=use_amp,
+            **perf,
+        )
 
     def _requireRemoteConfig(
         self, options: Optional[dict] = None,
@@ -444,6 +587,7 @@ class AutoAnnotateMixin:
         fallback_label = labels[0] if len(labels) == 1 else None
 
         def worker(progress_callback=None):
+            telemetry = _newRemoteTelemetry() if remote else None
             resolved, unavailable = self._resolveJobTasks(
                 tasks, project_id, progress_callback
             )
@@ -456,6 +600,7 @@ class AutoAnnotateMixin:
                     'skipped_boxes': [],
                     'unavailable': unavailable,
                     'failed': [],
+                    'remote_timing': telemetry,
                 }
             service = (
                 self.mobileSamService(device, remote_config=remote_config)
@@ -465,35 +610,145 @@ class AutoAnnotateMixin:
             skipped_boxes = []
             failed = []
             total = len(resolved)
+            prefetcher = (
+                _build_remote_prefetcher(remote_config, resolved)
+                if remote else None
+            )
             try:
-                for index, task in enumerate(resolved):
-                    def report(percent, message, _i=index):
-                        overall = int(((_i + percent / 100) / total) * 100)
-                        progress_callback(overall, message)
+                if remote:
+                    chunk_size = max(1, int(remote_config.batch_size))
+                    for start in range(0, len(resolved), chunk_size):
+                        chunk = resolved[start:start + chunk_size]
+                        chunk_len = len(chunk)
 
-                    # Each mask keeps the label of the box that prompted it, so
-                    # an all-labels run still produces per-class shapes.
-                    try:
-                        entries = service.segment_labeled(
-                            task['image_path'],
-                            [prompt['box'] for prompt in task['prompts']],
-                            [prompt['label'] for prompt in task['prompts']],
-                            report,
-                            min_score=min_score,
+                        def chunk_report(percent, message, _start=start,
+                                         _len=chunk_len):
+                            overall = int(
+                                ((_start + (percent / 100.0) * _len)
+                                 / total) * 100
+                            )
+                            if progress_callback is not None:
+                                progress_callback(overall, message)
+
+                        chunk_report(
+                            0,
+                            f"Running MobileSAM batch ({chunk_len} image(s))…",
                         )
-                    except (InterruptedError, RemoteAuthError, RemoteConfigError):
-                        raise
-                    except Exception as exc:
-                        logger.warning(
-                            "MobileSAM failed on image %s: %s",
-                            task['filename'], exc,
-                        )
-                        failed.append(task['filename'])
-                        continue
-                    results[task['image_id']] = entries
-                    for missing in getattr(service, 'last_skipped_labels', []):
-                        skipped_boxes.append((task['image_id'], missing))
+                        items = []
+                        tasks_by_id = {}
+                        for task in chunk:
+                            try:
+                                encoded = _take_remote_image(prefetcher, task, remote_config)
+                            except InterruptedError:
+                                raise
+                            except RemoteImageError as exc:
+                                logger.warning(
+                                    "Could not prepare image %s: %s",
+                                    task['filename'], exc,
+                                )
+                                failed.append(task['filename'])
+                                _recordRemoteOutcome(telemetry, ok=False)
+                                continue
+                            request_id = str(task['image_id'])
+                            items.append({
+                                'request_id': request_id,
+                                'encoded': encoded,
+                                'boxes': [
+                                    prompt['box']
+                                    for prompt in task['prompts']
+                                ],
+                                'labels': [
+                                    prompt['label']
+                                    for prompt in task['prompts']
+                                ],
+                            })
+                            tasks_by_id[request_id] = task
+                        if not items:
+                            continue
+                        try:
+                            batch_results = service.segment_labeled_batch(
+                                items, min_score=min_score,
+                                progress_callback=chunk_report,
+                            )
+                        except (InterruptedError, RemoteInferenceError):
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "MobileSAM remote batch failed (%d image(s)): "
+                                "%s", len(items), exc,
+                            )
+                            for task in tasks_by_id.values():
+                                failed.append(task['filename'])
+                                _recordRemoteOutcome(telemetry, ok=False)
+                            continue
+                        for task in chunk:
+                            request_id = str(task['image_id'])
+                            if request_id not in tasks_by_id:
+                                continue
+                            result = batch_results.get(request_id)
+                            if not isinstance(result, Mapping) or (
+                                result.get('status') != 'ok'
+                            ):
+                                error = (
+                                    result.get('error')
+                                    if isinstance(result, Mapping) else None
+                                )
+                                logger.warning(
+                                    "MobileSAM failed on image %s: %s",
+                                    task['filename'],
+                                    error or "remote batch error",
+                                )
+                                failed.append(task['filename'])
+                                _recordRemoteOutcome(telemetry, ok=False)
+                                continue
+                            _recordRemoteOutcome(
+                                telemetry, ok=True,
+                                timing=result.get('timing'),
+                            )
+                            results[task['image_id']] = (
+                                result.get('entries') or []
+                            )
+                            for missing in (
+                                result.get('skipped_labels') or []
+                            ):
+                                skipped_boxes.append(
+                                    (task['image_id'], missing)
+                                )
+                else:
+                    for index, task in enumerate(resolved):
+                        def report(percent, message, _i=index):
+                            overall = int(
+                                ((_i + (percent / 100)) / total) * 100
+                            )
+                            if progress_callback is not None:
+                                progress_callback(overall, message)
+
+                        # Each mask keeps the label of the box that prompted
+                        # it, so an all-labels run still produces per-class
+                        # shapes.
+                        try:
+                            entries = service.segment_labeled(
+                                task['image_path'],
+                                [prompt['box'] for prompt in task['prompts']],
+                                [prompt['label'] for prompt in task['prompts']],
+                                report,
+                                min_score=min_score,
+                            )
+                        except (InterruptedError, RemoteAuthError, RemoteConfigError):
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "MobileSAM failed on image %s: %s",
+                                task['filename'], exc,
+                            )
+                            failed.append(task['filename'])
+                            continue
+                        results[task['image_id']] = entries
+                        for missing in getattr(service, 'last_skipped_labels', []):
+                            skipped_boxes.append((task['image_id'], missing))
             finally:
+                if prefetcher is not None:
+                    prefetcher.close()
                 if remote:
                     service.unload()
             return {
@@ -504,6 +759,7 @@ class AutoAnnotateMixin:
                 'skipped_boxes': skipped_boxes,
                 'unavailable': unavailable,
                 'failed': failed,
+                'remote_timing': telemetry,
             }
 
         def on_done(result: dict):
@@ -520,6 +776,7 @@ class AutoAnnotateMixin:
                     4000,
                 )
             self._reportUnavailableImages("MobileSAM", result)
+            self._appendRemoteTimingToStatus(result)
 
         def on_error(message: str):
             QMessageBox.critical(
@@ -1549,6 +1806,7 @@ class AutoAnnotateMixin:
             return
 
         def worker(progress_callback=None):
+            telemetry = _newRemoteTelemetry() if remote else None
             resolved, unavailable = self._resolveJobTasks(
                 tasks, project_id, progress_callback
             )
@@ -1556,6 +1814,7 @@ class AutoAnnotateMixin:
                 return {
                     'results': {}, 'device': '', 'output': output,
                     'unavailable': unavailable, 'failed': [],
+                    'remote_timing': telemetry,
                 }
             service = (
                 self.yoloeService(
@@ -1563,6 +1822,7 @@ class AutoAnnotateMixin:
                 )
                 if remote else self.yoloeService(model_path, device)
             )
+            prefetcher = None
             try:
                 # Prompts and the encoder are prepared once; every image reuses
                 # the cached prompt embeddings.
@@ -1580,26 +1840,125 @@ class AutoAnnotateMixin:
                             int(percent * 0.15), message
                         ),
                     )
+                if remote:
+                    prefetcher = ImagePrefetcher(
+                        [task['image_path'] for task in resolved],
+                    )
                 results = {}
                 failed = []
                 total = len(resolved)
-                for index, task in enumerate(resolved):
-                    def report(percent, message, _i=index):
-                        overall = int(((_i + percent / 100) / total) * 100)
-                        progress_callback(15 + int(overall * 0.85), message)
-                    try:
-                        results[task['image_id']] = service.predict(
-                            task['image_path'], None, conf, iou, output, report
+                if remote:
+                    chunk_size = max(1, int(remote_config.batch_size))
+                    for start in range(0, len(resolved), chunk_size):
+                        chunk = resolved[start:start + chunk_size]
+                        chunk_len = len(chunk)
+
+                        def chunk_report(percent, message, _start=start,
+                                         _len=chunk_len):
+                            overall = int(
+                                ((_start + (percent / 100.0) * _len)
+                                 / total) * 100
+                            )
+                            progress_callback(
+                                15 + int(overall * 0.85), message,
+                            )
+
+                        chunk_report(
+                            0,
+                            f"Running YOLO-E batch ({chunk_len} image(s))…",
                         )
-                    except (InterruptedError, RemoteAuthError, RemoteConfigError):
-                        raise
-                    except Exception as exc:
-                        logger.warning(
-                            "YOLO-E failed on image %s: %s",
-                            task['filename'], exc,
-                        )
-                        failed.append(task['filename'])
+                        items = []
+                        tasks_by_id = {}
+                        for task in chunk:
+                            try:
+                                encoded = _take_remote_image(prefetcher, task, remote_config)
+                            except InterruptedError:
+                                raise
+                            except RemoteImageError as exc:
+                                logger.warning(
+                                    "Could not prepare image %s: %s",
+                                    task['filename'], exc,
+                                )
+                                failed.append(task['filename'])
+                                _recordRemoteOutcome(telemetry, ok=False)
+                                continue
+                            request_id = str(task['image_id'])
+                            items.append({
+                                'request_id': request_id,
+                                'encoded': encoded,
+                            })
+                            tasks_by_id[request_id] = task
+                        if not items:
+                            continue
+                        try:
+                            batch_results = service.predict_batch(
+                                items, None, conf, iou, output,
+                                chunk_report,
+                            )
+                        except (InterruptedError, RemoteInferenceError):
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "YOLO-E remote batch failed (%d image(s)): %s",
+                                len(items), exc,
+                            )
+                            for task in tasks_by_id.values():
+                                failed.append(task['filename'])
+                                _recordRemoteOutcome(telemetry, ok=False)
+                            continue
+                        for task in chunk:
+                            request_id = str(task['image_id'])
+                            if request_id not in tasks_by_id:
+                                continue
+                            result = batch_results.get(request_id)
+                            if not isinstance(result, Mapping) or (
+                                result.get('status') != 'ok'
+                            ):
+                                error = (
+                                    result.get('error')
+                                    if isinstance(result, Mapping) else None
+                                )
+                                logger.warning(
+                                    "YOLO-E failed on image %s: %s",
+                                    task['filename'],
+                                    error or "remote batch error",
+                                )
+                                failed.append(task['filename'])
+                                _recordRemoteOutcome(telemetry, ok=False)
+                                continue
+                            _recordRemoteOutcome(
+                                telemetry, ok=True,
+                                timing=result.get('timing'),
+                            )
+                            results[task['image_id']] = (
+                                result.get('shapes') or []
+                            )
+                else:
+                    for index, task in enumerate(resolved):
+                        def report(percent, message, _i=index):
+                            overall = int(
+                                ((_i + (percent / 100)) / total) * 100
+                            )
+                            progress_callback(
+                                15 + int(overall * 0.85), message,
+                            )
+                        try:
+                            results[task['image_id']] = service.predict(
+                                task['image_path'], None, conf, iou, output,
+                                report,
+                            )
+                        except (InterruptedError, RemoteAuthError, RemoteConfigError):
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "YOLO-E failed on image %s: %s",
+                                task['filename'], exc,
+                            )
+                            failed.append(task['filename'])
+                            continue
             finally:
+                if prefetcher is not None:
+                    prefetcher.close()
                 if remote:
                     service.unload()
             return {
@@ -1608,11 +1967,13 @@ class AutoAnnotateMixin:
                 'output': output,
                 'unavailable': unavailable,
                 'failed': failed,
+                'remote_timing': telemetry,
             }
 
         def on_done(result: dict):
             self._applyYoloeResult(result)
             self._reportUnavailableImages("YOLO-E", result)
+            self._appendRemoteTimingToStatus(result)
 
         def on_error(message: str):
             QMessageBox.critical(
@@ -2695,6 +3056,7 @@ class AutoAnnotateMixin:
         open_image_id = self.current_image_id
 
         def worker(progress_callback=None):
+            telemetry = _newRemoteTelemetry() if remote else None
             current_shapes = []
             failed: List[str] = []
             unavailable: List[str] = []
@@ -2714,58 +3076,22 @@ class AutoAnnotateMixin:
                         device, low_spec=low_spec,
                     )
                 )
+                prefetcher = None
                 try:
-                    resolver = self._remoteImageResolver(project_id)
+                    loop_tasks = tasks
+                    if remote:
+                        loop_tasks, unavailable = self._resolveJobTasks(
+                            tasks, project_id, progress_callback,
+                        )
+                        prefetcher = _build_remote_prefetcher(
+                            remote_config, loop_tasks,
+                        )
+                    resolver = None if remote else self._remoteImageResolver(
+                        project_id
+                    )
                     try:
-                        for i, task in enumerate(tasks):
-                            if not remote:
-                                # Reclaim garbage between images so a low-RAM
-                                # machine stays clear of the OS OOM killer.
-                                maybe_collect_memory()
-
-                            # CPU low-spec: widen the thread pool while the GUI
-                            # is idle, and shrink it back if the user starts
-                            # interacting so the UI stays responsive.
-                            retune = getattr(service, 'retune_threads', None)
-                            if (not remote and low_spec
-                                    and retune is not None
-                                    and getattr(service, 'device', None)
-                                    == DEVICE_CPU):
-                                retune(gui_idle_thread_count(), total - i)
-
-                            def report(percent, message, _i=i):
-                                overall = int(
-                                    ((_i + percent / 100) / total) * 100
-                                )
-                                if progress_callback is not None:
-                                    progress_callback(overall, message)
-
-                            try:
-                                path = resolver(task.get('image'))
-                            except Exception as exc:
-                                logger.warning(
-                                    "Could not resolve image %s: %s",
-                                    task['filename'], exc,
-                                )
-                                path = None
-                            if not path:
-                                unavailable.append(task['filename'])
-                                continue
-
-                            try:
-                                detections = service.detect(
-                                    path, prompts, threshold, report,
-                                )
-                            except (InterruptedError, RemoteAuthError, RemoteConfigError):
-                                raise
-                            except Exception as exc:
-                                logger.warning(
-                                    "Grounding DINO failed on image %s: %s",
-                                    task['filename'], exc,
-                                )
-                                failed.append(task['filename'])
-                                continue
-
+                        def _apply_task_detections(task, detections):
+                            nonlocal current_shapes, others_changed
                             shapes = self._promptShapes(detections)
                             if task['image_id'] == open_image_id:
                                 current_shapes = shapes
@@ -2784,13 +3110,178 @@ class AutoAnnotateMixin:
                                     )
                                     others_changed = True
                                 upsert_engine_done(
-                                    project_id, engine, task['image_id'],
+                                    project_id, engine,
+                                    task['image_id'],
                                 )
+
+                        if remote:
+                            chunk_size = max(1, int(remote_config.batch_size))
+
+                            for start in range(0, len(loop_tasks), chunk_size):
+                                chunk = loop_tasks[start:start + chunk_size]
+                                chunk_len = len(chunk)
+
+                                def chunk_report(percent, message,
+                                                 _start=start,
+                                                 _len=chunk_len):
+                                    overall = int(
+                                        ((_start + (percent / 100.0) * _len)
+                                         / total) * 100
+                                    )
+                                    if progress_callback is not None:
+                                        progress_callback(overall, message)
+
+                                chunk_report(
+                                    0,
+                                    f"Running Grounding DINO remote batch "
+                                    f"({chunk_len} image(s))…",
+                                )
+                                items = []
+                                tasks_by_id = {}
+                                for task in chunk:
+                                    try:
+                                        encoded = _take_remote_image(prefetcher, task, remote_config)
+                                    except InterruptedError:
+                                        raise
+                                    except RemoteImageError as exc:
+                                        logger.warning(
+                                            "Could not prepare image %s: %s",
+                                            task['filename'], exc,
+                                        )
+                                        failed.append(task['filename'])
+                                        _recordRemoteOutcome(
+                                            telemetry, ok=False,
+                                        )
+                                        continue
+                                    request_id = str(task['image_id'])
+                                    items.append({
+                                        'request_id': request_id,
+                                        'encoded': encoded,
+                                        'image_path': task.get('image_path'),
+                                    })
+                                    tasks_by_id[request_id] = task
+                                if not items:
+                                    continue
+
+                                try:
+                                    batch_results = service.detect_batch(
+                                        items, prompts, threshold,
+                                        chunk_report,
+                                    )
+                                except (
+                                    InterruptedError, RemoteInferenceError,
+                                ):
+                                    raise
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Grounding DINO remote batch failed "
+                                        "(%d image(s)): %s",
+                                        len(items), exc,
+                                    )
+                                    for task in tasks_by_id.values():
+                                        failed.append(task['filename'])
+                                        _recordRemoteOutcome(
+                                            telemetry, ok=False,
+                                        )
+                                    continue
+
+                                for task in chunk:
+                                    request_id = str(task['image_id'])
+                                    if request_id not in tasks_by_id:
+                                        continue
+                                    result = batch_results.get(request_id)
+                                    if not isinstance(result, Mapping) or (
+                                        result.get('status') != 'ok'
+                                    ):
+                                        error = (
+                                            result.get('error')
+                                            if isinstance(result, Mapping)
+                                            else None
+                                        )
+                                        logger.warning(
+                                            "Grounding DINO failed on "
+                                            "image %s: %s",
+                                            task['filename'],
+                                            error or "remote batch error",
+                                        )
+                                        failed.append(task['filename'])
+                                        _recordRemoteOutcome(
+                                            telemetry, ok=False,
+                                        )
+                                        continue
+                                    _recordRemoteOutcome(
+                                        telemetry, ok=True,
+                                        timing=result.get('timing'),
+                                    )
+                                    _apply_task_detections(
+                                        task, result.get('detections') or [],
+                                    )
+                        else:
+                            for i, task in enumerate(loop_tasks):
+                                # Reclaim garbage between images so a low-RAM
+                                # machine stays clear of the OS OOM killer.
+                                maybe_collect_memory()
+
+                                # CPU low-spec: widen the thread pool while the
+                                # GUI is idle, and shrink it back if the user
+                                # starts interacting so the UI stays responsive.
+                                retune = getattr(service, 'retune_threads', None)
+                                if (low_spec and retune is not None
+                                        and getattr(service, 'device', None)
+                                        == DEVICE_CPU):
+                                    retune(gui_idle_thread_count(), total - i)
+
+                                def report(percent, message, _i=i):
+                                    overall = int(
+                                        ((_i + percent / 100) / total) * 100
+                                    )
+                                    if progress_callback is not None:
+                                        progress_callback(overall, message)
+
+                                try:
+                                    path = resolver(task.get('image'))
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Could not resolve image %s: %s",
+                                        task['filename'], exc,
+                                    )
+                                    path = None
+                                if not path:
+                                    unavailable.append(task['filename'])
+                                    continue
+
+                                try:
+                                    detections = service.detect(
+                                        path, prompts, threshold, report,
+                                    )
+                                except (
+                                    InterruptedError, RemoteAuthError,
+                                    RemoteConfigError,
+                                ):
+                                    raise
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Grounding DINO failed on image %s: %s",
+                                        task['filename'], exc,
+                                    )
+                                    failed.append(task['filename'])
+                                    _recordRemoteOutcome(telemetry, ok=False)
+                                    continue
+                                _recordRemoteOutcome(
+                                    telemetry, ok=True,
+                                    timing=getattr(
+                                        service, 'last_timing', None,
+                                    ),
+                                )
+                                _apply_task_detections(task, detections)
                     finally:
-                        close = getattr(resolver, 'close', None)
-                        if close is not None:
-                            close()
+                        if resolver is not None:
+                            close = getattr(resolver, 'close', None)
+                            if close is not None:
+                                close()
                 finally:
+                    if prefetcher is not None:
+                        prefetcher.close()
                     if remote or low_spec:
                         service.unload()
             return {
@@ -2801,6 +3292,7 @@ class AutoAnnotateMixin:
                 'failed': failed,
                 'unavailable': unavailable,
                 'low_spec': low_spec,
+                'remote_timing': telemetry,
             }
 
         def on_done(result: dict):
@@ -2822,6 +3314,7 @@ class AutoAnnotateMixin:
                 8000,
             )
             self._reportUnavailableImages("Grounding DINO", result)
+            self._appendRemoteTimingToStatus(result)
             dialog = self._auto_annotate_dialog
             if dialog is not None and hasattr(dialog, "updateScopeCounts"):
                 dialog.updateScopeCounts()
@@ -2930,6 +3423,7 @@ class AutoAnnotateMixin:
             return
 
         def worker(progress_callback=None):
+            telemetry = _newRemoteTelemetry() if remote else None
             resolved, unavailable = self._resolveJobTasks(
                 tasks, project_id, progress_callback
             )
@@ -2938,6 +3432,7 @@ class AutoAnnotateMixin:
                     'results': {}, 'device': '',
                     'fallback_count': 0, 'dropped_count': 0,
                     'unavailable': unavailable, 'failed': [],
+                    'remote_timing': telemetry,
                 }
             detector = None
             segmenter = None
@@ -2954,38 +3449,128 @@ class AutoAnnotateMixin:
             fallback_count = 0
             dropped_count = 0
             total = len(resolved)
+            prefetcher = (
+                _build_remote_prefetcher(remote_config, resolved)
+                if remote_obb is not None else None
+            )
 
             try:
-                for index, task in enumerate(resolved):
-                    def report(percent, message, _i=index):
-                        overall = int(((_i + percent / 100) / total) * 100)
-                        progress_callback(overall, message)
+                if remote_obb is not None:
+                    chunk_size = max(1, int(remote_config.batch_size))
+                    for start in range(0, len(resolved), chunk_size):
+                        chunk = resolved[start:start + chunk_size]
+                        chunk_len = len(chunk)
 
-                    # DINO owns the first 45% of an image and MobileSAM the
-                    # rest: a mask cannot exist before its box does.
-                    def detect_report(percent, message, _report=report):
-                        _report(int(percent * 0.45), message)
+                        def chunk_report(percent, message, _start=start,
+                                         _len=chunk_len):
+                            overall = int(
+                                ((_start + (percent / 100.0) * _len)
+                                 / total) * 100
+                            )
+                            if progress_callback is not None:
+                                progress_callback(overall, message)
 
-                    def segment_report(percent, message, _report=report):
-                        _report(45 + int(percent * 0.55), message)
-
-                    shapes = []
-                    try:
-                        if remote_obb is not None:
-                            remote_result = remote_obb.run(
-                                task['image_path'], prompts, threshold,
+                        chunk_report(
+                            0,
+                            f"Running Prompt OBB batch "
+                            f"({chunk_len} image(s))…",
+                        )
+                        items = []
+                        tasks_by_id = {}
+                        for task in chunk:
+                            try:
+                                encoded = _take_remote_image(prefetcher, task, remote_config)
+                            except InterruptedError:
+                                raise
+                            except RemoteImageError as exc:
+                                logger.warning(
+                                    "Could not prepare image %s: %s",
+                                    task['filename'], exc,
+                                )
+                                failed.append(task['filename'])
+                                _recordRemoteOutcome(telemetry, ok=False)
+                                results[task['image_id']] = []
+                                continue
+                            request_id = str(task['image_id'])
+                            items.append({
+                                'request_id': request_id,
+                                'encoded': encoded,
+                            })
+                            tasks_by_id[request_id] = task
+                        if not items:
+                            continue
+                        try:
+                            batch_results = remote_obb.run_batch(
+                                items, prompts,
+                                threshold=threshold,
                                 min_mask_score=min_mask_score,
                                 fallback_box=fallback_box,
-                                progress_callback=report,
+                                progress_callback=chunk_report,
                             )
-                            shapes = remote_result.get('shapes') or []
+                        except (InterruptedError, RemoteInferenceError):
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "Prompt OBB remote batch failed "
+                                "(%d image(s)): %s", len(items), exc,
+                            )
+                            for task in tasks_by_id.values():
+                                failed.append(task['filename'])
+                                _recordRemoteOutcome(telemetry, ok=False)
+                                results[task['image_id']] = []
+                            continue
+                        for task in chunk:
+                            request_id = str(task['image_id'])
+                            if request_id not in tasks_by_id:
+                                continue
+                            result = batch_results.get(request_id)
+                            if not isinstance(result, Mapping) or (
+                                result.get('status') != 'ok'
+                            ):
+                                error = (
+                                    result.get('error')
+                                    if isinstance(result, Mapping) else None
+                                )
+                                logger.warning(
+                                    "Prompt OBB failed on image %s: %s",
+                                    task['filename'],
+                                    error or "remote batch error",
+                                )
+                                failed.append(task['filename'])
+                                _recordRemoteOutcome(telemetry, ok=False)
+                                results[task['image_id']] = []
+                                continue
+                            shapes = result.get('shapes') or []
                             fallback_count += int(
-                                remote_result.get('fallback_count') or 0
+                                result.get('fallback_count') or 0
                             )
                             dropped_count += int(
-                                remote_result.get('dropped_count') or 0
+                                result.get('dropped_count') or 0
                             )
-                        else:
+                            _recordRemoteOutcome(
+                                telemetry, ok=True,
+                                timing=result.get('timing'),
+                            )
+                            results[task['image_id']] = shapes
+                else:
+                    for index, task in enumerate(resolved):
+                        def report(percent, message, _i=index):
+                            overall = int(
+                                ((_i + (percent / 100)) / total) * 100
+                            )
+                            if progress_callback is not None:
+                                progress_callback(overall, message)
+
+                        # DINO owns the first 45% of an image and MobileSAM
+                        # the rest: a mask cannot exist before its box does.
+                        def detect_report(percent, message, _report=report):
+                            _report(int(percent * 0.45), message)
+
+                        def segment_report(percent, message, _report=report):
+                            _report(45 + int(percent * 0.55), message)
+
+                        shapes = []
+                        try:
                             detections = detector.detect(
                                 task['image_path'], prompts, threshold,
                                 detect_report,
@@ -3025,19 +3610,22 @@ class AutoAnnotateMixin:
                                         fallback_count += missing
                                     else:
                                         dropped_count += missing
-                    except (InterruptedError, RemoteAuthError, RemoteConfigError):
-                        raise
-                    except Exception as exc:
-                        # One unreadable image must not abort a multi-image run.
-                        logger.warning(
-                            "Prompt OBB failed on image %s: %s",
-                            task['filename'], exc,
-                        )
-                        failed.append(task['filename'])
-                        shapes = []
+                        except (InterruptedError, RemoteAuthError, RemoteConfigError):
+                            raise
+                        except Exception as exc:
+                            # One unreadable image must not abort a multi-image
+                            # run.
+                            logger.warning(
+                                "Prompt OBB failed on image %s: %s",
+                                task['filename'], exc,
+                            )
+                            failed.append(task['filename'])
+                            shapes = []
 
-                    results[task['image_id']] = shapes
+                        results[task['image_id']] = shapes
             finally:
+                if prefetcher is not None:
+                    prefetcher.close()
                 if remote_obb is not None:
                     remote_obb.unload()
 
@@ -3048,6 +3636,7 @@ class AutoAnnotateMixin:
                 'dropped_count': dropped_count,
                 'unavailable': unavailable,
                 'failed': failed,
+                'remote_timing': telemetry,
             }
 
         def on_done(result: dict):
@@ -3065,6 +3654,7 @@ class AutoAnnotateMixin:
                     6000,
                 )
             self._reportUnavailableImages("Prompt OBB", result)
+            self._appendRemoteTimingToStatus(result)
 
         def on_error(message: str):
             QMessageBox.critical(

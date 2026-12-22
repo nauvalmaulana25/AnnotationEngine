@@ -22,6 +22,7 @@ from annotation_engine.services.device import (
     DEVICE_AUTO,
     DEVICE_CPU,
     describe_device,
+    is_remote_device,
     resolve_device,
     ultralytics_device,
 )
@@ -90,6 +91,11 @@ class YOLOEService:
     """Ultralytics YOLO-E open-vocabulary segmentation."""
 
     def __init__(self, model_path: str, *, device: str = DEVICE_AUTO):
+        if is_remote_device(device):
+            raise ValueError(
+                "Remote inference uses RemoteYOLOEService, not the local "
+                "YOLO-E service."
+            )
         self.model_path = str(model_path)
         self.device_preference = device
         self.device = resolve_device(device)

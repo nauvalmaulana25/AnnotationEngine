@@ -1,0 +1,313 @@
+## Blueprint: Run Batch 10 on Remote T4 GPU + Produce Comparison
+
+### Objective
+
+Run the 156-image Grounding DINO benchmark against the **remote Colab T4 worker**, then compare:
+
+- **Local CPU/ONNX** baseline (sampled safely — **do not repeat 156-image local CPU run**),
+- **Remote T4** sequential single,
+- **Remote T4** prefetch single,
+- **Remote T4** batch 2 + prefetch,
+- **Remote T4** batch 4 + prefetch.
+
+Keep the same dataset, prompts, threshold, image size, and preprocessing across every mode. Keep the local baseline fan-safe: sampled images and limited CPU threads.
+
+---
+
+## Preconditions (before build batches)
+
+1. Open `colab_worker/annotation_engine_worker.ipynb` in Colab, select **Runtime → T4 GPU**, and run all cells.
+2. Confirm the install cell uses the `wget` cloudflared binary (it already does).
+3. Copy the printed **Server URL** and **API Token**.
+4. Verify the worker from the laptop:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$URL/health"
+```
+
+Expected fields:
+
+```json
+{
+  "status": "ok",
+  "api_version": "1",
+  "device": "cuda:0",
+  "gpu_name": "Tesla T4",
+  "vram_gb": 15.0,
+  "gpu_concurrency": 1,
+  "loaded_models": []
+}
+```
+
+5. Prepare one fixed 156-image dataset directory — ideally the same real dataset used before, or generate a deterministic folder once and reuse it for all modes and local baseline.
+
+---
+
+# Step-by-Step Build Batches (`build` Mode)
+
+## Batch 1 — Worker metadata + warm-up support in benchmark
+
+**Files:**
+
+- `colab_worker/benchmark_remote.py`
+- `annotation_engine/tests/smoke_remote_benchmark.py`
+
+**Implement:**
+
+- `fetch_worker_info(url, token, timeout=...)` calling `GET /health` and returning:
+  - `gpu_name`, `vram_gb`, `device`, `gpu_concurrency`, `loaded_models`.
+- CLI flag:
+  ```text
+  --warmup N       default 1
+  ```
+  Run one or more untimed `detect` calls before each mode (or once before the benchmark) to load the model and avoid including cold-start time in the comparison.
+- Store:
+  - `warmup_s`,
+  - `worker` metadata,
+  - benchmark timestamp and benchmark parameters (`prompts`, `threshold`, `max_image_side`, dataset count/hash).
+- Keep `run_benchmark()` backward-compatible; provide metadata alongside results in the JSON output, e.g.:
+  ```json
+  {
+    "worker": {"gpu_name": "Tesla T4", "vram_gb": 15.0, ...},
+    "parameters": {"count": 156, "threshold": 0.3, ...},
+    "warmup_s": 12.4,
+    "results": [...]
+  }
+  ```
+
+**Tests (`smoke_remote_benchmark.py`):**
+
+- Health metadata is fetched and attached.
+- Warm-up runs before timing and is excluded from `wall_s`.
+- Existing 4-mode results still pass.
+- No metadata/token appears in per-image JSONL output.
+
+**Gate:** benchmark smoke test passes against the local synthetic worker.
+
+---
+
+## Batch 2 — Comparison engine + safe local baseline mode
+
+**Files:**
+
+- `colab_worker/benchmark_remote.py`
+- `annotation_engine/tests/smoke_remote_benchmark.py`
+
+**Implement:**
+
+- `compare_results(remote_results, local_results)` producing normalized comparison rows:
+
+  ```text
+  mode
+  successful / failed
+  requests
+  wall_s
+  images_per_minute
+  avg_server_ms_per_image
+  avg_transfer_ms_per_image
+  avg_encode_ms_per_image
+  avg_total_ms_per_image
+  speedup_vs_local
+  speedup_vs_remote_sequential
+  success_rate
+  ```
+
+- CLI flags:
+  ```text
+  --local-json PATH       merge previously measured local baseline
+  --compare-output PATH   write Markdown comparison report
+  --compare-csv PATH      write CSV comparison table
+  --local-only            run only the sampled local baseline and exit
+  --run-label TEXT        e.g. "remote_t4"
+  ```
+- Escaped local baseline:
+  ```text
+  --local-only --local-sample 8 --local-threads 2 --local-device cpu
+  ```
+  Uses the existing sample/cap logic and extrapolates full-run time (`estimated_full_s`); never runs 156 CPU images unless `--allow-heavy-cpu` is explicitly passed.
+- Support reading local result JSONs from:
+  - `--local-json` file,
+  - existing `--local-baseline` results in the same run,
+  - a list or `{results: [...]}` wrapper.
+- Add `--remote-timeout` or read-timeout override for T4 cold-start safety if necessary.
+
+**Tests:**
+
+- Comparison math:
+  - `speedup_vs_remote_sequential = remote sequential wall / mode wall`,
+  - per-image metrics use successful image count,
+  - missing local baseline produces `n/a` or null instead of crashing.
+- `--local-only` invokes the local baseline only and does not require a worker URL.
+- Markdown/CSV include all four remote modes plus local baseline.
+- Local sample and thread caps are honored.
+
+**Gate:** synthetic benchmark + comparison smoke test passes; no CPU saturation.
+
+---
+
+## Batch 3 — T4 run robustness
+
+**Files:**
+
+- `colab_worker/benchmark_remote.py`
+- `annotation_engine/tests/smoke_remote_benchmark.py`
+
+**Implement:**
+
+- Optional repeats:
+  ```text
+  --repeats N   default 1
+  ```
+  Run each remote mode `N` times and report median/min/max for `wall_s`, `images_per_minute`, and timing aggregates.
+- Per-mode partial failure summary already exists; ensure worker 500/401/auth errors are recorded clearly and abort only the relevant mode/run.
+- Record T4-specific environment:
+  - `gpu_name` must equal T4 in the report header (mark mismatch if another GPU is used).
+- Add a compact Markdown report:
+
+```markdown
+## Worker
+Tesla T4 — 15.0 GB — GPU concurrency 1
+
+## Results (156 images)
+| Mode | OK | Wall (s) | Img/min | Speedup vs local | Speedup vs sequential | Server ms/img | Transfer ms/img |
+...
+```
+
+**Tests:**
+
+- `--repeats 2` performs two runs per mode and reports median values.
+- Auth failure from `/health` aborts before modes with a useful message.
+- Report format contains modes, sample counts, and speedup columns.
+
+**Gate:** all benchmark tests green.
+
+---
+
+## Batch 4 — Execute T4 benchmark (pilot → full)
+
+Run a short pilot first:
+
+```bash
+source "/home/nauval/Documents/auto annotator/venv/bin/activate"
+
+python -m colab_worker.benchmark_remote \
+  --url "$URL" --token "$TOKEN" \
+  --images-dir ./bench156 \
+  --count 16 \
+  --prompts "person,car,dog" \
+  --threshold 0.3 \
+  --warmup 1 \
+  --run-label "remote_t4_pilot" \
+  --output /tmp/opencode/bench_t4_pilot.json
+```
+
+Check:
+
+- all images succeed,
+- `worker.gpu_name` is `Tesla T4`,
+- no 401/500/timeout errors,
+- per-mode timings look reasonable.
+
+Then execute the full 156-image run:
+
+```bash
+python -m colab_worker.benchmark_remote \
+  --url "$URL" --token "$TOKEN" \
+  --images-dir ./bench156 \
+  --count 156 \
+  --prompts "person,car,dog" \
+  --threshold 0.3 \
+  --warmup 1 \
+  --repeats 2 \
+  --run-label "remote_t4" \
+  --output /tmp/opencode/bench_t4.json \
+  --output-dir /tmp/opencode/bench_t4_out \
+  --local-json /tmp/opencode/bench_local.json \
+  --compare-output /tmp/opencode/bench_compare.md \
+  --compare-csv /tmp/opencode/bench_compare.csv
+```
+
+If no local baseline JSON exists, run it separately and safely:
+
+```bash
+python -m colab_worker.benchmark_remote \
+  --local-only \
+  --images-dir ./bench156 \
+  --count 156 \
+  --local-sample 8 \
+  --local-threads 2 \
+  --local-device cpu \
+  --output /tmp/opencode/bench_local.json
+```
+
+**Gate:**
+
+- `bench_t4.json` created,
+- `bench_compare.md` and `bench_compare.csv` created,
+- 156 images present in each mode's JSONL output,
+- no local CPU fan-stress run longer than 8 sampled images at 2 threads.
+
+---
+
+## Batch 5 — Comparison table and interpretation
+
+Use identical dataset/settings. Compare:
+
+| Mode | Wall (s) | Img/min | Speedup vs Local CPU | Speedup vs Remote Sequential | Server ms/img | Transfer ms/img | Success |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Local CPU/ONNX (sampled 8) | extrapolated | extrapolated | 1.00× | — | — | — | … |
+| Remote T4 sequential single | measured | measured | … | 1.00× | … | … | 156/156 |
+| Remote T4 prefetch single | measured | measured | … | … | … | … | 156/156 |
+| Remote T4 batch 2 + prefetch | measured | measured | … | … | … | … | 156/156 |
+| Remote T4 batch 4 + prefetch | measured | measured | … | … | … | … | 156/156 |
+
+Formulas to apply in the report:
+
+```text
+speedup_vs_local = local_est_full_s / remote_wall_s
+speedup_vs_sequential = sequential_wall_s / mode_wall_s
+avg_server_ms_per_image = server_inference_ms_total / successful_images
+avg_transfer_ms_per_image = transfer_ms_total / successful_images
+avg_total_ms_per_image = total_ms_total / successful_images
+```
+
+Interpretation:
+
+- **Local CPU/ONNX**: use sampled actual timing plus `estimated_full_s`; do not present the extrapolation as measured full-run time without labeling it.
+- **T4 sequential vs prefetch**: shows upload/encode overlap benefit.
+- **T4 sequential vs batch 2/4**: shows request round-trip/network reduction benefit.
+- **Server vs transfer split**: shows whether the T4 is inference-bound or tunnel/network-bound. On T4, expect transfer/tunnel overhead to become a larger share than on local GPU.
+- **Warm-up time** is reported separately and excluded from benchmark wall time.
+
+---
+
+## Batch 6 — Final verification
+
+1. Run full smoke suite:
+   ```bash
+   for f in annotation_engine/tests/smoke_*.py; do ...
+   ```
+   Required: all existing tests + new benchmark tests pass.
+2. Confirm `bench_t4_out/*.jsonl` has 156 lines per mode.
+3. Confirm `bench_compare.md` includes:
+   - worker GPU `Tesla T4`,
+   - dataset count 156,
+   - all 4 remote modes + local baseline,
+   - success/fail counts,
+   - warm-up time,
+   - speedups.
+4. Stop Colab worker/tunnel after benchmark.
+5. `git diff --check` clean.
+6. Save report outputs under a safe path (e.g. `/tmp/opencode/` or project docs) and update `prompt.md` Batch 10/11 results with T4 numbers separately from the earlier local RTX 3060 run.
+
+---
+
+## Important safety notes
+
+- **Never rerun the 156-image local CPU baseline without sampling limits.** Keep `--local-only --local-sample 8 --local-threads 2` unless you intentionally pass `--allow-heavy-cpu`.
+- Run the T4 benchmark with the **same 156 images** and settings for all modes to make the comparison valid.
+- Warm up the T4 model before measurement so the first request's model load does not skew sequential mode.
+- Keep the Colab tab open while running; if the tunnel URL/token changes, rerun with the new values.
+- If batch 4 causes a T4 error, rerun with batch 2 or lower `--max-image-side`; report partial failures honestly.
+
+No files were modified in this plan; switch to `build` mode to implement Batches 1–3, then run Batches 4–6.

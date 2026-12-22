@@ -148,14 +148,41 @@ class FakeRemoteDino:
         self.unloaded = False
 
     def detect(self, image_path, prompts, threshold=0.3,
-               progress_callback=None):
-        name = Path(image_path).name
-        self.calls.append(name)
-        if name in self.interrupt_on:
-            raise InterruptedError()
-        if name in self.fail_on:
-            raise self.fail_on[name]
-        return [{"label": "cat", "score": 0.9, "box": [1, 2, 20, 30]}]
+               progress_callback=None, *, encoded=None):
+        raise AssertionError("remote Grounding DINO should use detect_batch")
+
+    def detect_batch(self, items, prompts, threshold=0.3,
+                     progress_callback=None):
+        results = {}
+        for item in items:
+            name = Path(item.get("image_path")).name
+            self.calls.append(name)
+            if name in self.interrupt_on:
+                raise InterruptedError()
+            if name in self.fail_on:
+                failure = self.fail_on[name]
+                if isinstance(failure, ri.RemoteInferenceError):
+                    raise failure
+                results[item["request_id"]] = {
+                    "status": "error",
+                    "request_id": item["request_id"],
+                    "error": {
+                        "code": "inference_failed",
+                        "message": str(failure),
+                    },
+                }
+                continue
+            results[item["request_id"]] = {
+                "status": "ok",
+                "request_id": item["request_id"],
+                "detections": [{
+                    "label": "cat", "score": 0.9,
+                    "box": [1, 2, 20, 30],
+                }],
+            }
+        if progress_callback:
+            progress_callback(100, "batch done")
+        return results
 
     def unload(self):
         self.unloaded = True
@@ -246,9 +273,9 @@ check("run remains resumable after missing-URL rejection",
       (dbm.get_resumable_engine_run(pid, "grounding_dino"),
        dbm.engine_done_ids(pid, "grounding_dino")))
 
-# ------------------------------------ cancellation preserves finished images
+# ------------------------------------ cancellation discards an unfinished chunk
 pid, ids = new_project("CANCEL")
-window.loadImage(ids[1])  # open = b, so a is written incrementally first
+window.loadImage(ids[1])  # open = b
 fake = FakeRemoteDino()
 fake.interrupt_on.add("b.png")
 window.localGroundingDinoService = fake_factory
@@ -258,10 +285,10 @@ window.runGroundingDINO({
     "device": "remote", "low_spec": False,
     "remote_url": "https://worker.example.com", "remote_token": "t",
 })
-check("cancellation keeps images finished before the interrupt",
+check("cancellation discards the unfinished batch items",
       fake.calls == ["a.png", "b.png"]
-      and dbm.engine_done_ids(pid, "grounding_dino") == {ids[0]}
-      and len(dbm.get_annotation(ids[0])["data"]["shapes"]) == 1
+      and dbm.engine_done_ids(pid, "grounding_dino") == set()
+      and not dbm.get_annotation(ids[0])
       and not dbm.get_annotation(ids[1]),
       (fake.calls, dbm.engine_done_ids(pid, "grounding_dino")))
 check("cancellation leaves the run resumable and unloads the client",
@@ -280,8 +307,8 @@ window.runGroundingDINO({
     "device": "remote", "low_spec": False, "resume": True,
     "remote_url": "https://worker.example.com", "remote_token": "t",
 })
-check("cancelled run resumes and finishes the last image",
-      fake.calls == ["b.png"]
+check("cancelled run resumes and finishes the remaining images",
+      fake.calls == ["a.png", "b.png"]
       and dbm.engine_done_ids(pid, "grounding_dino") == set(ids)
       and dbm.get_resumable_engine_run(pid, "grounding_dino") is None,
       (fake.calls, dbm.engine_done_ids(pid, "grounding_dino")))
@@ -349,10 +376,12 @@ class FakeRemoteYoloe:
     def prepare(self, prompts, report=None):
         return {"prompts": list(prompts)}
 
-    def predict(self, image_path, labels, conf, iou, output, report=None):
-        name = Path(image_path).name
-        self.calls.append(name)
-        raise ri.RemoteAuthError("bad token", status_code=401)
+    def predict_batch(self, items, labels=None, conf=0.25, iou=0.45,
+                      output="polygon", progress_callback=None):
+        for item in items[:1]:
+            self.calls.append(item.get("request_id"))
+            raise ri.RemoteAuthError("bad token", status_code=401)
+        return {}
 
     def unload(self):
         self.unloaded = True
@@ -373,8 +402,8 @@ window.runYoloe({
     "remote_url": "https://worker.example.com", "remote_token": "bad",
 })
 check("YOLO-E auth error aborts the batch on the first image",
-      fake_yoloe.calls == ["a.png"] and fake_yoloe.unloaded,
-      (fake_yoloe.calls, fake_yoloe.unloaded))
+      fake_yoloe.calls == [str(ids[0])] and fake_yoloe.unloaded,
+      (fake_yoloe.calls, fake_yoloe.unloaded, ids))
 check("YOLO-E auth failure surfaces as a fatal dialog",
       any(kind == "critical" and "bad token" in text
           for kind, text in messages),
