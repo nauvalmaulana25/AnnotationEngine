@@ -78,7 +78,6 @@ _migrate_models_dir(LEGACY_MODELS_DIR, MODELS_DIR)
 DATABASE_PATH = APP_DATA_DIR / 'annotation_engine.db'
 
 # Model URLs
-MOBILE_SAM_ONNX_URL = "https://github.com/ChaoningZhang/MobileSAM/raw/master/weights/mobile_sam.onnx"
 DINOV2_MODEL_NAME = "facebook/dinov2-small"
 
 # Default settings

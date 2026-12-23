@@ -83,21 +83,29 @@ try:
     check("sample_images picks evenly spaced images deterministically",
           sampled == [images[0], images[2], images[5]],
           sampled)
+    from annotation_engine.services import device as dev
+
     check("local baseline defaults to a small sampled run",
           bench.local_baseline_limits(8, 2, 156) == (8, 2))
-    check("local baseline caps sample and threads unless allow_heavy",
-          bench.local_baseline_limits(156, 8, 156) == (24, 4)
-          and bench.local_baseline_limits(
-              156, 8, 156, allow_heavy=True,
-          ) == (156, 4),
-          (bench.local_baseline_limits(156, 8, 156),
-           bench.local_baseline_limits(156, 8, 156, allow_heavy=True)))
+    with mock.patch.object(dev, "_available_cpus", return_value=16):
+        check("local baseline caps threads to the CPU safeguard",
+              bench.local_baseline_limits(156, 99, 156) == (24, 8)
+              and bench.local_baseline_limits(
+                  156, 8, 156, allow_heavy=True,
+              ) == (156, 8),
+              (bench.local_baseline_limits(156, 99, 156),
+               bench.local_baseline_limits(
+                   156, 8, 156, allow_heavy=True)))
+    with mock.patch.object(dev, "_available_cpus", return_value=2):
+        check("low-core local baseline stays at one thread",
+              bench.local_baseline_limits(8, 4, 156) == (8, 1),
+              bench.local_baseline_limits(8, 4, 156))
 
     class FakeLocalService:
         calls = 0
         threads = []
 
-        def __init__(self, device="auto", low_spec=False, **kwargs):
+        def __init__(self, device="auto", **kwargs):
             self.device_description = "fake CPU"
 
         def set_threads(self, count):
@@ -120,7 +128,7 @@ try:
         local_payload = bench.run_local_baseline(
             name="fake_local", image_paths=images,
             prompts=["person"], threshold=0.3, device="cpu",
-            low_spec=True, sample_count=3, threads=2,
+            sample_count=3, threads=2,
             output_dir=tmp / "local_out",
         )
     check("local baseline runs only the sampled images with capped threads",
@@ -279,7 +287,7 @@ try:
         calls = 0
         threads = []
 
-        def __init__(self, device="auto", low_spec=False, **kwargs):
+        def __init__(self, device="auto", **kwargs):
             self.device_description = "fake CPU"
 
         def set_threads(self, count):
@@ -313,6 +321,7 @@ try:
           and FakeCliLocal.threads == [2]
           and local_report["worker"] is None
           and local_out.is_file()
+          and local_report["results"][0]["name"] == "local_cpu"
           and local_report["results"][0]["estimated_full_s"] is not None,
           (FakeCliLocal.calls, FakeCliLocal.threads,
            local_report["results"][0].get("estimated_full_s")))

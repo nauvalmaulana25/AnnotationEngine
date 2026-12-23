@@ -71,13 +71,11 @@ try:
     app.processEvents()
 
     # ------------------------------------------------ Grounding DINO readiness
-    check("Grounding DINO local preset is disabled in remote mode",
-          not dialog.gdino_performance.isEnabled())
     check("Grounding DINO note explains remote execution",
           "remote GPU" in dialog.gdino_device_note.text(),
           dialog.gdino_device_note.text())
-    check("Grounding DINO ignores local low_spec choice remotely",
-          dialog._lowSpec() is False)
+    check("Grounding DINO has no local performance control",
+          not hasattr(dialog, "gdino_performance"))
 
     emitted_gdino = []
     dialog.runGroundingDINO.connect(emitted_gdino.append)
@@ -190,11 +188,11 @@ try:
 
     emitted_gdino.clear()
     dialog._emitGroundingDino()
-    check("Grounding DINO emits remote payload with URL and low_spec false",
+    check("Grounding DINO emits remote payload without low_spec",
           emitted_gdino
           and emitted_gdino[0].get("device") == "remote"
           and emitted_gdino[0].get("remote_url") == "https://worker.example.com"
-          and emitted_gdino[0].get("low_spec") is False,
+          and "low_spec" not in emitted_gdino[0],
           emitted_gdino)
 
     emitted_sam.clear()
@@ -226,14 +224,8 @@ try:
     # ------------------------------------------------ back to local restores UI
     dialog.device_combo.setCurrentIndex(local_index)
     app.processEvents()
-    if dialog._gdino_low_spec_locked:
-        check("local Grounding DINO preset stays locked on low-spec",
-              not dialog.gdino_performance.isEnabled())
-    else:
-        check("local Grounding DINO preset is enabled again",
-              dialog.gdino_performance.isEnabled())
     check("local Grounding DINO note no longer mentions remote",
-          "remote GPU" not in dialog.gdino_device_note.text().lower(),
+          "remote gpu" not in dialog.gdino_device_note.text().lower(),
           dialog.gdino_device_note.text())
     check("local MobileSAM status is no longer remote",
           "remote" not in dialog.sam_model_label.text().lower(),

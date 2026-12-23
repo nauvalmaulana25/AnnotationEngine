@@ -4,9 +4,6 @@ AnnotationEngine Desktop - YOLO Service
 Detection / segmentation / pose / oriented-box inference backed by Ultralytics.
 Mirrors ``MobileSAMService``'s shape: lazy import, cached model, device-aware,
 with an out-of-memory fallback to CPU.
-
-A ``low_spec`` preset shrinks the input from 640 to 416 px and caps detections
-at 100, keeping CPU-only runs responsive on weak machines.
 """
 import gc
 import os
@@ -45,12 +42,10 @@ KEYPOINT_CONF_THRESHOLD = 0.0
 # Segmentation masks with fewer than this many points are not drawable.
 MIN_POLYGON_POINTS = 3
 
-# Input / detection budget. 416 is a multiple of 32 (Ultralytics' stride), so
-# it is valid for every task while cutting the pixel count to ~42% of 640.
+# Input / detection budget. 640 is Ultralytics' standard resolution and 300
+# keeps dense scenes while staying within predictable memory use.
 STANDARD_IMGSZ = 640
-LOW_SPEC_IMGSZ = 416
 STANDARD_MAX_DET = 300
-LOW_SPEC_MAX_DET = 100
 
 
 def yolo_engine_key(model_path: str) -> str:
@@ -59,10 +54,8 @@ def yolo_engine_key(model_path: str) -> str:
     return f"yolo:{name}" if name else "yolo"
 
 
-def predict_options(low_spec: bool) -> dict:
-    """Keyword options passed to Ultralytics ``predict`` for the preset."""
-    if low_spec:
-        return {"imgsz": LOW_SPEC_IMGSZ, "max_det": LOW_SPEC_MAX_DET}
+def predict_options() -> dict:
+    """Keyword options passed to Ultralytics ``predict``."""
     return {"imgsz": STANDARD_IMGSZ, "max_det": STANDARD_MAX_DET}
 
 
@@ -179,8 +172,6 @@ class YOLOService:
         conf: float,
         iou: float,
         progress_callback: ProgressCallback = None,
-        *,
-        low_spec: bool = False,
     ) -> List[dict]:
         """Run YOLO on one image and return LabelMe shape dicts.
 
@@ -195,7 +186,7 @@ class YOLOService:
 
         _report(progress_callback, 0, f"Running YOLO on {os.path.basename(image_path)}")
 
-        results = self._predict(model, image_path, conf, iou, low_spec=low_spec)
+        results = self._predict(model, image_path, conf, iou)
         if not results:
             _report(progress_callback, 100, "No detections")
             return []
@@ -219,12 +210,11 @@ class YOLOService:
         _report(progress_callback, 100, f"Found {len(shapes)} shape(s)")
         return shapes
 
-    def _predict(self, model, image_path: str, conf: float, iou: float,
-                 low_spec: bool = False):
+    def _predict(self, model, image_path: str, conf: float, iou: float):
         """Run ``predict`` on the resolved device, falling back on OOM."""
         options = dict(
             source=str(image_path), conf=float(conf), iou=float(iou),
-            verbose=False, **predict_options(low_spec),
+            verbose=False, **predict_options(),
         )
         try:
             return model.predict(device=ultralytics_device(self.device), **options)

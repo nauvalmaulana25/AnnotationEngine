@@ -79,28 +79,25 @@ dialog.runGroundingDINO.connect(emitted.append)
 dialog._startGroundingDinoResume({
     "prompts": ["cat"], "threshold": 0.3, "low_spec": True,
     "device": "remote", "scope_kind": "all",
-}, low_spec=True)
+})
 check("resuming a remote run selects the remote device",
       dialog.selectedDevice() == "remote",
       dialog.selectedDevice())
-check("resume emits remote device with fresh URL/token and low_spec false",
+check("resume emits remote device with fresh URL/token",
       emitted
       and emitted[0].get("device") == "remote"
       and emitted[0].get("remote_url") == "https://new-tunnel.example.com/"
       and emitted[0].get("remote_token") == "new-token"
-      and emitted[0].get("low_spec") is False
+      and "low_spec" not in emitted[0]
       and emitted[0].get("resume") is True,
       emitted)
 check("resume opens the remote panel",
-      not dialog.remote_panel.isHidden()
-      and not dialog.gdino_performance.isEnabled())
+      not dialog.remote_panel.isHidden())
 dialog.done(0)
 
 # ------------------------------------------------------- project/window helper
 window = mw.MainWindow()
 window._syncGridAnnotations = lambda: None
-_orig_is_low = mw_auto.is_low_spec
-mw_auto.is_low_spec = lambda: True  # simulate a weak laptop
 _orig_remote_dino_factory = window.localGroundingDinoService
 _orig_remote_yoloe_factory = window.yoloeService
 _orig_run_job = window._runBackgroundJob
@@ -206,8 +203,8 @@ fake = FakeRemoteDino()
 factory_configs = []
 
 
-def fake_factory(device=None, low_spec=False, remote_config=None):
-    factory_configs.append((device, low_spec, remote_config))
+def fake_factory(device=None, remote_config=None):
+    factory_configs.append((device, remote_config))
     return fake
 
 
@@ -215,16 +212,15 @@ window.localGroundingDinoService = fake_factory
 messages.clear()
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "unannotated",
-    "device": "remote", "low_spec": True, "resume": True,
+    "device": "remote", "resume": True,
     "remote_url": "https://changed-tunnel.example.com/",
     "remote_token": "changed-token",
 })
 check("remote resume uses the new URL/token from the current session",
       len(factory_configs) == 1
       and factory_configs[0][0] == "remote"
-      and factory_configs[0][1] is False
-      and factory_configs[0][2].url == "https://changed-tunnel.example.com/"
-      and factory_configs[0][2].token == "changed-token",
+      and factory_configs[0][1].url == "https://changed-tunnel.example.com/"
+      and factory_configs[0][1].token == "changed-token",
       factory_configs)
 check("resume processes only the remaining image",
       fake.calls == ["b.png"], fake.calls)
@@ -249,7 +245,7 @@ pid, ids = new_project("NONURL")
 window.loadImage(ids[1])
 dbm.upsert_engine_done(pid, "grounding_dino", ids[0])
 run_id = dbm.create_engine_run(pid, "grounding_dino", {
-    "prompts": ["cat"], "threshold": 0.3, "low_spec": False,
+    "prompts": ["cat"], "threshold": 0.3,
     "device": "remote", "scope_kind": "all",
 }, ids)
 QSettings().remove(ri.REMOTE_URL_SETTING_KEY)
@@ -260,7 +256,7 @@ window.localGroundingDinoService = fake_factory
 messages.clear()
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "unannotated",
-    "device": "remote", "low_spec": False, "resume": True,
+    "device": "remote", "resume": True,
     "remote_url": "", "remote_token": "",
 })
 check("resume without a URL stops before the worker",
@@ -282,7 +278,7 @@ window.localGroundingDinoService = fake_factory
 messages.clear()
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "all",
-    "device": "remote", "low_spec": False,
+    "device": "remote",
     "remote_url": "https://worker.example.com", "remote_token": "t",
 })
 check("cancellation discards the unfinished batch items",
@@ -304,7 +300,7 @@ fake.calls = []
 window.localGroundingDinoService = fake_factory
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "unannotated",
-    "device": "remote", "low_spec": False, "resume": True,
+    "device": "remote", "resume": True,
     "remote_url": "https://worker.example.com", "remote_token": "t",
 })
 check("cancelled run resumes and finishes the remaining images",
@@ -322,7 +318,7 @@ window.localGroundingDinoService = fake_factory
 messages.clear()
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "all",
-    "device": "remote", "low_spec": False,
+    "device": "remote",
     "remote_url": "https://worker.example.com", "remote_token": "t",
 })
 check("one image error does not stop the remote batch",
@@ -345,7 +341,7 @@ window.localGroundingDinoService = fake_factory
 messages.clear()
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "all",
-    "device": "remote", "low_spec": False,
+    "device": "remote",
     "remote_url": "https://worker.example.com", "remote_token": "bad",
 })
 check("remote auth error aborts before processing more images",
@@ -412,7 +408,6 @@ check("YOLO-E auth failure surfaces as a fatal dialog",
 window.localGroundingDinoService = _orig_remote_dino_factory
 window.yoloeService = _orig_remote_yoloe_factory
 window._runBackgroundJob = _orig_run_job
-mw_auto.is_low_spec = _orig_is_low
 window.annotations_dirty = False
 window.close()
 

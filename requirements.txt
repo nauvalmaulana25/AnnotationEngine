@@ -1,6 +1,5 @@
 # Core dependencies
 PySide6>=6.6.0
-onnxruntime>=1.19.0
 psutil>=5.9.0
 torch>=2.1.0
 torchvision>=0.16.0
@@ -15,11 +14,6 @@ cryptography>=41.0.0
 requests>=2.31.0
 tqdm>=4.66.0
 paramiko>=3.4.0
-
-# Auto-annotation (Grounding DINO CPU low-spec ONNX export/quantization).
-# onnxruntime is declared under core dependencies above.
-onnx>=1.16.0
-onnxscript>=0.1.0
 
 # Auto-annotation (YOLO / YOLO-E). YOLO-E 26 checkpoints need >=8.4.0.
 # Text prompting additionally needs the Ultralytics CLIP fork; Ultralytics

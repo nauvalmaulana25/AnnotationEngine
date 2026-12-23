@@ -54,7 +54,6 @@ DEFAULT_PROMPTS = ["person", "car", "dog"]
 DEFAULT_LOCAL_SAMPLE = 8
 MAX_LOCAL_SAMPLE_DEFAULT = 24
 DEFAULT_LOCAL_THREADS = 2
-MAX_LOCAL_THREADS = 4
 
 
 def sample_images(image_paths, count: int) -> List[Path]:
@@ -82,7 +81,14 @@ def local_baseline_limits(
         thread_value = int(threads)
     except (TypeError, ValueError):
         thread_value = DEFAULT_LOCAL_THREADS
-    thread_value = max(1, min(MAX_LOCAL_THREADS, thread_value))
+    thread_ceiling = DEFAULT_LOCAL_THREADS
+    try:
+        from annotation_engine.services.device import cpu_thread_limit
+
+        thread_ceiling = cpu_thread_limit()
+    except Exception:
+        pass
+    thread_value = max(1, min(thread_ceiling, thread_value))
     return sample_value, thread_value
 
 
@@ -410,17 +416,17 @@ def run_local_baseline(
     prompts: List[str],
     threshold: float,
     device: str,
-    low_spec: bool,
     sample_count: int = DEFAULT_LOCAL_SAMPLE,
     threads: int = DEFAULT_LOCAL_THREADS,
     allow_heavy: bool = False,
     output_dir: Optional[Path] = None,
 ) -> Dict:
-    """Sampled local Grounding DINO baseline (CPU/ONNX or GPU).
+    """Sampled local Grounding DINO baseline (CPU or GPU).
 
     Runs only a bounded sample (default 8 images, max 24 unless
-    ``allow_heavy``), caps CPU threads to 2 by default, and extrapolates the
-    full-run time. This avoids sustained CPU saturation and loud laptop fans.
+    ``allow_heavy``), caps CPU threads to the shared CPU safeguard by default
+    (2 threads), and extrapolates the full-run time. This avoids sustained
+    CPU saturation and loud laptop fans.
     """
     from annotation_engine.services.grounding_dino import (
         LocalGroundingDINOService,
@@ -434,7 +440,7 @@ def run_local_baseline(
         sample_count, threads, total_images, allow_heavy=allow_heavy,
     )
     selected = sample_images(image_paths, clamped_sample)
-    service = LocalGroundingDINOService(device=device, low_spec=low_spec)
+    service = LocalGroundingDINOService(device=device)
     if str(device).startswith("cpu"):
         setter = getattr(service, "set_threads", None)
         if callable(setter):
@@ -541,7 +547,6 @@ def run_benchmark_report(
     use_amp: bool = False,
     include_local: bool = False,
     local_device: str = "cpu",
-    local_low_spec: bool = True,
     local_sample: int = DEFAULT_LOCAL_SAMPLE,
     local_threads: int = DEFAULT_LOCAL_THREADS,
     local_allow_heavy: bool = False,
@@ -590,10 +595,9 @@ def run_benchmark_report(
         results.append(aggregated)
     if include_local:
         results.append(run_local_baseline(
-            name=("local_cpu_onnx" if local_device == "cpu" and local_low_spec
-                  else "local"),
+            name=("local_cpu" if local_device == "cpu" else "local"),
             image_paths=image_paths, prompts=prompts, threshold=threshold,
-            device=local_device, low_spec=local_low_spec,
+            device=local_device,
             sample_count=local_sample, threads=local_threads,
             allow_heavy=local_allow_heavy, output_dir=output_dir,
         ))
@@ -637,7 +641,6 @@ def run_benchmark(
     use_amp: bool = False,
     include_local: bool = False,
     local_device: str = "cpu",
-    local_low_spec: bool = True,
     local_sample: int = DEFAULT_LOCAL_SAMPLE,
     local_threads: int = DEFAULT_LOCAL_THREADS,
     local_allow_heavy: bool = False,
@@ -653,7 +656,7 @@ def run_benchmark(
         threshold=threshold, max_image_side=max_image_side,
         jpeg_quality=jpeg_quality, use_amp=use_amp,
         include_local=include_local, local_device=local_device,
-        local_low_spec=local_low_spec, local_sample=local_sample,
+        local_sample=local_sample,
         local_threads=local_threads, local_allow_heavy=local_allow_heavy,
         warmup=warmup, repeats=repeats, run_label=run_label,
         output_dir=output_dir, worker_info=worker_info,
@@ -916,7 +919,6 @@ def main(argv=None):
     parser.add_argument("--local-only", action="store_true",
                         help="Run only the sampled local baseline")
     parser.add_argument("--local-device", default="cpu")
-    parser.add_argument("--local-standard", action="store_true")
     parser.add_argument("--local-sample", type=int,
                         default=DEFAULT_LOCAL_SAMPLE,
                         help="Local baseline images (default 8, max 24)")
@@ -942,12 +944,9 @@ def main(argv=None):
 
     if args.local_only:
         local_only = run_local_baseline(
-            name=("local_cpu_onnx"
-                  if args.local_device == "cpu"
-                  and not args.local_standard else "local"),
+            name=("local_cpu" if args.local_device == "cpu" else "local"),
             image_paths=images, prompts=prompts,
             threshold=args.threshold, device=args.local_device,
-            low_spec=not args.local_standard,
             sample_count=args.local_sample, threads=args.local_threads,
             allow_heavy=args.allow_heavy_cpu,
             output_dir=Path(args.output_dir) if args.output_dir else None,
@@ -984,7 +983,6 @@ def main(argv=None):
         use_amp=args.use_amp,
         include_local=args.local_baseline,
         local_device=args.local_device,
-        local_low_spec=not args.local_standard,
         local_sample=args.local_sample,
         local_threads=args.local_threads,
         local_allow_heavy=args.allow_heavy_cpu,

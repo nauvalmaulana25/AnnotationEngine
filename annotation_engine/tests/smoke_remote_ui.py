@@ -19,10 +19,10 @@ encryption_module.APP_DATA_DIR = TMP
 import annotation_engine.core.database as dbm
 dbm.DATABASE_PATH = config.DATABASE_PATH
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QRect, QSettings
 QSettings.setDefaultFormat(QSettings.IniFormat)
 QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(TMP))
-from PySide6.QtWidgets import QApplication, QLineEdit
+from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton, QScrollArea
 
 app = QApplication([])
 failures = []
@@ -261,6 +261,76 @@ check("reopened dialog restores performance settings",
       and dialog2.remote_fp16_check.isChecked(),
       dialog2.remotePerformanceSettings())
 dialog2.done(0)
+
+# ------------------------------------------- advanced panel stays on screen
+def pump(rounds=6):
+    for _ in range(rounds):
+        app.processEvents()
+
+
+def close_button(dialog):
+    for button in dialog.findChildren(QPushButton):
+        if button.text() == "Close":
+            return button
+    return None
+
+
+dialog3 = AutoAnnotateDialog(None, None, labels=["cat"])
+dialog3.show()
+pump()
+check("the dialog body lives in a scroll area",
+      isinstance(dialog3.content_scroll, QScrollArea)
+      and dialog3.content_scroll.widgetResizable())
+close_btn = close_button(dialog3)
+check("the Close row stays outside the scrolling body",
+      close_btn is not None
+      and not dialog3.content_scroll.isAncestorOf(close_btn)
+      and close_btn.isVisible())
+
+dialog3.device_combo.setCurrentIndex(
+    dialog3.device_combo.findData(dev.DEVICE_REMOTE)
+)
+pump()
+dialog3.remote_advanced_toggle.setChecked(True)
+pump()
+avail = app.primaryScreen().availableGeometry()
+frame = dialog3.frameGeometry()
+check("expanding Advanced never pushes the dialog off screen",
+      frame.top() >= avail.top() and frame.bottom() <= avail.bottom()
+      and frame.left() >= avail.left() and frame.right() <= avail.right(),
+      (frame.getRect(), avail.getRect()))
+check("the Close button remains inside the visible dialog",
+      close_btn is not None
+      and dialog3.rect().contains(
+          close_btn.mapTo(dialog3, close_btn.rect().center())
+      )
+      and close_btn.mapToGlobal(close_btn.rect().bottomLeft()).y()
+      <= avail.bottom(),
+      (close_btn.geometry() if close_btn else None, dialog3.size().toTuple()))
+check("a short screen falls back to scrolling the dialog body",
+      dialog3.height() <= avail.height() - 2 * 16
+      and dialog3.content_scroll.verticalScrollBar().maximum() > 0,
+      (dialog3.height(), dialog3.content_scroll.verticalScrollBar().maximum()))
+
+# When there is room, expanding grows the dialog instead of scrolling.
+dialog3.remote_advanced_toggle.setChecked(False)
+pump()
+dialog3._screen_available_geometry = lambda: QRect(0, 0, 1920, 1200)
+dialog3.resize(700, 680)
+pump()
+dialog3.remote_advanced_toggle.setChecked(True)
+pump()
+check("with room available Advanced grows the dialog",
+      dialog3.height() > 680, dialog3.height())
+check("growth avoids a scrollbar when everything fits",
+      dialog3.content_scroll.verticalScrollBar().maximum() == 0,
+      (dialog3.height(),
+       dialog3.content_scroll.verticalScrollBar().maximum()))
+dialog3.remote_advanced_toggle.setChecked(False)
+pump()
+check("collapsing Advanced restores the previous height",
+      dialog3.height() == 680, dialog3.height())
+dialog3.done(0)
 
 print()
 if failures:

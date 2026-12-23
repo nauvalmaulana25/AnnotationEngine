@@ -3,9 +3,9 @@
 from typing import List
 
 from PySide6.QtWidgets import (
-    QDialog, QVBoxLayout, QLabel, QPushButton, QComboBox, QTabWidget,
-    QProgressBar, QHBoxLayout, QFrame, QLineEdit, QWidget, QMessageBox,
-    QSpinBox, QDoubleSpinBox, QCheckBox,
+    QApplication, QDialog, QVBoxLayout, QLabel, QPushButton, QComboBox,
+    QTabWidget, QProgressBar, QHBoxLayout, QFrame, QLineEdit, QWidget,
+    QMessageBox, QSpinBox, QDoubleSpinBox, QCheckBox, QScrollArea,
 )
 from PySide6.QtCore import QSettings, QThread, Signal, Slot
 from annotation_engine.services.device import (
@@ -44,6 +44,11 @@ DEFAULT_REMOTE_BATCH_SIZE = MAX_BATCH_SIZE
 DEFAULT_REMOTE_PREFETCH = 2
 DEFAULT_REMOTE_FAST_SIZE = DEFAULT_MAX_IMAGE_SIDE
 DEFAULT_REMOTE_FP16 = False
+
+# Keep the dialog frame away from the desktop edges so the title bar and the
+# bottom close button stay reachable on short or DPI-scaled screens.
+SCREEN_EDGE_MARGIN = 16
+MIN_DIALOG_HEIGHT = 480
 
 
 class _RemoteHealthProbe(QThread):
@@ -144,6 +149,9 @@ class AutoAnnotateDialog(
         self.setWindowTitle("Auto Annotate")
         self.setModal(True)
         self.resize(800, 680)
+        self.setMinimumSize(640, MIN_DIALOG_HEIGHT)
+        self._height_before_expand = None
+        self._screen_fit_applied = False
         
         self.setupUI()
         self.refreshModelStatus()
@@ -157,6 +165,17 @@ class AutoAnnotateDialog(
     def setupUI(self):
         layout = QVBoxLayout(self)
 
+        # The body scrolls when the window is smaller than its content (for
+        # example after expanding Advanced performance on a short/scaled
+        # screen).  Progress and the Close row stay outside the scroll area
+        # so they are always reachable.
+        self.content_scroll = QScrollArea()
+        self.content_scroll.setWidgetResizable(True)
+        self.content_scroll.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        self.content_layout = QVBoxLayout(content)
+        self.content_layout.setContentsMargins(0, 0, 0, 0)
+
         tabs = QTabWidget()
         self.tabs = tabs
 
@@ -167,28 +186,155 @@ class AutoAnnotateDialog(
         self.buildYoloTab(tabs)
         self.buildKeypointsTab(tabs)
 
-        layout.addWidget(tabs)
-        
+        self.content_layout.addWidget(tabs, 1)
+
         # One device selector for every tab: the services share the hardware.
-        self.setupDeviceRow(layout)
-        
+        self.setupDeviceRow(self.content_layout)
+        self.content_scroll.setWidget(content)
+        layout.addWidget(self.content_scroll, 1)
+
         # Progress
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
-        
+
         self.progress_label = QLabel("")
         layout.addWidget(self.progress_label)
-        
+
         # Buttons
         buttons = QHBoxLayout()
         buttons.addStretch()
-        
+
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.accept)
         buttons.addWidget(close_btn)
-        
+
         layout.addLayout(buttons)
+
+    def showEvent(self, event):
+        """Fit the initially requested size into the available screen."""
+        super().showEvent(event)
+        if not self._screen_fit_applied:
+            self._screen_fit_applied = True
+            self._fit_to_screen()
+
+    def _screen_available_geometry(self):
+        screen = self.screen() or QApplication.primaryScreen()
+        return screen.availableGeometry() if screen is not None else None
+
+    def _frame_extras(self):
+        """Return the window-manager frame overhead around the client area."""
+        frame = self.frameGeometry()
+        return (
+            max(0, frame.width() - self.width()),
+            max(0, frame.height() - self.height()),
+        )
+
+    def _max_client_size(self):
+        avail = self._screen_available_geometry()
+        if avail is None:
+            return None
+        extra_w, extra_h = self._frame_extras()
+        max_w = max(200, avail.width() - extra_w - 2 * SCREEN_EDGE_MARGIN)
+        max_h = max(
+            MIN_DIALOG_HEIGHT,
+            avail.height() - extra_h - 2 * SCREEN_EDGE_MARGIN,
+        )
+        return max_w, max_h
+
+    def _keep_on_screen(self):
+        """Shift the window so its frame stays inside the available screen."""
+        avail = self._screen_available_geometry()
+        if avail is None or not self.isVisible():
+            return
+        frame = self.frameGeometry()
+        dx = 0
+        dy = 0
+        left = avail.left() + SCREEN_EDGE_MARGIN
+        top = avail.top() + SCREEN_EDGE_MARGIN
+        right = avail.right() - SCREEN_EDGE_MARGIN
+        bottom = avail.bottom() - SCREEN_EDGE_MARGIN
+        if frame.right() > right:
+            dx = right - frame.right()
+        if frame.left() + dx < left:
+            dx = left - frame.left()
+        if frame.bottom() > bottom:
+            dy = bottom - frame.bottom()
+        if frame.top() + dy < top:
+            dy = top - frame.top()
+        if dx or dy:
+            self.move(self.x() + dx, self.y() + dy)
+
+    def _fit_to_screen(self):
+        """Clamp the dialog height to the screen, allowing body scrolling."""
+        limits = self._max_client_size()
+        if limits is not None:
+            max_w, max_h = limits
+            target_w = min(self.width(), max_w)
+            target_h = max(
+                min(self.height(), max_h), MIN_DIALOG_HEIGHT
+            )
+            if self.width() != target_w or self.height() != target_h:
+                self.resize(target_w, target_h)
+        self._keep_on_screen()
+
+    def _preferred_dialog_height(self):
+        """Height that fits the whole body without scrolling, plus chrome."""
+        self.content_layout.activate()
+        self.layout().activate()
+        viewport_h = self.content_scroll.viewport().height()
+        overhead = max(0, self.height() - viewport_h) if viewport_h else 0
+        return overhead + self.content_layout.sizeHint().height()
+
+    def _grow_for_content(self):
+        """Grow to avoid a scrollbar when the screen has room for it."""
+        if not self.isVisible():
+            return
+        desired = self._preferred_dialog_height()
+        if desired <= self.height():
+            return
+        limits = self._max_client_size()
+        max_h = limits[1] if limits is not None else desired
+        min_h = max(self.minimumSizeHint().height(), MIN_DIALOG_HEIGHT)
+        target = int(max(min_h, min(desired, max_h)))
+        if target != self.height():
+            self.resize(self.width(), target)
+            self._keep_on_screen()
+
+    def _onAdvancedToggled(self, checked):
+        """Show the advanced controls and grow only while the screen allows."""
+        content_layout = self.content_layout
+        content_layout.activate()
+        before = content_layout.minimumSize().height()
+        self.remote_advanced_panel.setVisible(bool(checked))
+        if not self.isVisible():
+            return
+        content_layout.activate()
+        self.layout().activate()
+        after = content_layout.minimumSize().height()
+        delta = max(0, after - before)
+
+        if checked:
+            if self._height_before_expand is None:
+                self._height_before_expand = self.height()
+            desired = max(
+                self.height() + delta, self._preferred_dialog_height()
+            )
+        else:
+            previous = self._height_before_expand
+            self._height_before_expand = None
+            desired = (
+                previous if previous is not None
+                else self._preferred_dialog_height()
+            )
+
+        limits = self._max_client_size()
+        max_h = limits[1] if limits is not None else desired
+        min_h = max(self.minimumSizeHint().height(), MIN_DIALOG_HEIGHT)
+        target = int(max(min_h, min(desired, max_h)))
+        if target != self.height():
+            self.resize(self.width(), target)
+        self._keep_on_screen()
 
 
     def setupDeviceRow(self, layout: QVBoxLayout):
@@ -360,7 +506,7 @@ class AutoAnnotateDialog(
 
         layout.addWidget(self.remote_advanced_panel)
         self.remote_advanced_toggle.toggled.connect(
-            self.remote_advanced_panel.setVisible
+            self._onAdvancedToggled
         )
         self.remote_advanced_panel.setVisible(False)
         return panel
@@ -567,6 +713,7 @@ class AutoAnnotateDialog(
             set_role(self.remote_config_status, "muted")
         else:
             set_role(self.remote_config_status, "muted")
+        self._grow_for_content()
 
     def _probeRemoteConfig(self) -> RemoteConfig:
         """Validate the fields and return a short-timeout probe config."""

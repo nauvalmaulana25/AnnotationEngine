@@ -19,10 +19,9 @@ from annotation_engine.services.model_manager import (
 from annotation_engine.services.yolo_service import yolo_engine_key
 from annotation_engine.ui.theme import set_role
 from .common import (
-    LABEL_LIST_MAX_HEIGHT, YOLO_PERFORMANCE_KEY, YOLO_SCOPE_ALL,
+    LABEL_LIST_MAX_HEIGHT, YOLO_SCOPE_ALL,
     YOLO_SCOPE_CURRENT, YOLO_SCOPE_SELECTED, YOLO_SCOPE_UNANNOTATED,
 )
-from .performance import PerformancePreset
 
 
 class YoloTabMixin:
@@ -114,19 +113,6 @@ class YoloTabMixin:
         )
         self.yolo_scope.addItem("All project images", YOLO_SCOPE_ALL)
         yolo_layout.addRow("Images:", self.yolo_scope)
-
-        self.yolo_performance = PerformancePreset(
-            YOLO_PERFORMANCE_KEY,
-            note=(
-                "Low-spec mode runs at 416 px with at most 100 detections, "
-                "caps CPU threads and releases the model after the run."
-            ),
-            locked_note=(
-                "Low-spec mode is enforced on this machine (416 px, max 100 "
-                "detections, CPU-safe, model released after the run)."
-            ),
-        )
-        yolo_layout.addRow("Performance:", self.yolo_performance)
 
         self.yolo_remote_note = QLabel("")
         set_role(self.yolo_remote_note, "warning")
@@ -351,7 +337,6 @@ class YoloTabMixin:
             'iou': self.yolo_iou.value(),
             'scope': self.yolo_scope.currentData(),
             'image_ids': self.selected_images,
-            'low_spec': self.yolo_performance.isLowSpec(),
         }))
 
     # ---------------------------------------------------------------- resume
@@ -435,10 +420,8 @@ class YoloTabMixin:
 
         conf = float(config.get("conf") or 0.25)
         iou = float(config.get("iou") or 0.45)
-        low_spec = bool(config.get("low_spec"))
         self.yolo_conf.setValue(conf)
         self.yolo_iou.setValue(iou)
-        self.yolo_performance.setLowSpec(low_spec)
         self.yolo_scope.setCurrentIndex(
             self.yolo_scope.findData(YOLO_SCOPE_UNANNOTATED)
         )
@@ -449,7 +432,6 @@ class YoloTabMixin:
             'iou': iou,
             'scope': YOLO_SCOPE_UNANNOTATED,
             'image_ids': self.selected_images,
-            'low_spec': low_spec,
             'resume': True,
         }))
 
@@ -461,4 +443,3 @@ class YoloTabMixin:
         self.yolo_download_btn.setEnabled(not running)
         self.yolo_model_combo.setEnabled(not running)
         self.yolo_scope.setEnabled(not running)
-        self.yolo_performance.setEnabled(not running)

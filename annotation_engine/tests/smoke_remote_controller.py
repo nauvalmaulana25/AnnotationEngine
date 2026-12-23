@@ -115,7 +115,7 @@ check("empty remote URL is rejected before a job",
       _messages)
 
 # ------------------------------------------------------------- service factories
-svc = window.localGroundingDinoService("remote", low_spec=False)
+svc = window.localGroundingDinoService("remote")
 check("Grounding DINO factory returns remote adapter",
       isinstance(svc, ri.RemoteGroundingDINOService))
 svc.unload()
@@ -201,27 +201,17 @@ fake_dino = FakeRemoteDino()
 dino_factory_calls = []
 
 
-def fake_dino_factory(device=None, low_spec=False, remote_config=None):
-    dino_factory_calls.append((device, low_spec, remote_config))
+def fake_dino_factory(device=None, remote_config=None):
+    dino_factory_calls.append((device, remote_config))
     return fake_dino
 
 
 orig_factory = window.localGroundingDinoService
 window.localGroundingDinoService = fake_dino_factory
 window._runBackgroundJob = run_now
-_orig_is_low = mw_auto.is_low_spec
-mw_auto.is_low_spec = lambda: True
-_orig_threads = mw_auto.inference_threads
 _orig_memory = mw_auto.maybe_collect_memory
-_orig_idle = mw_auto.gui_idle_thread_count
-_thread_calls = []
 _memory_calls = []
-_idle_calls = []
-mw_auto.inference_threads = lambda low_spec: (
-    _thread_calls.append(low_spec) or _orig_threads(low_spec)
-)
 mw_auto.maybe_collect_memory = lambda: _memory_calls.append(1)
-mw_auto.gui_idle_thread_count = lambda: _idle_calls.append(1) or 1
 _orig_create = mw_auto.create_engine_run
 captured_configs = []
 
@@ -234,30 +224,26 @@ def capture_create(project_id, engine, cfg, order):
 mw_auto.create_engine_run = capture_create
 
 window.runGroundingDINO({
-    "prompts": ["cat"], "device": "remote", "low_spec": False,
+    "prompts": ["cat"], "device": "remote",
     "scope": "all",
 })
 
-mw_auto.is_low_spec = _orig_is_low
-mw_auto.inference_threads = _orig_threads
 mw_auto.maybe_collect_memory = _orig_memory
-mw_auto.gui_idle_thread_count = _orig_idle
 mw_auto.create_engine_run = _orig_create
 window.localGroundingDinoService = orig_factory
 window._runBackgroundJob = _orig_run_job
 
-check("remote Grounding DINO bypasses low-spec CPU forcing",
+check("remote Grounding DINO factory uses remote adapter",
       len(dino_factory_calls) == 1
-      and dino_factory_calls[0][0] == "remote"
-      and dino_factory_calls[0][1] is False,
+      and dino_factory_calls[0][0] == "remote",
       dino_factory_calls)
 check("remote Grounding DINO receives decrypted config",
       dino_factory_calls
-      and dino_factory_calls[0][2] is not None
-      and dino_factory_calls[0][2].token == token)
-check("remote Grounding DINO skips local thread/memory helpers",
-      not _thread_calls and not _memory_calls and not _idle_calls,
-      (_thread_calls, _memory_calls, _idle_calls))
+      and dino_factory_calls[0][1] is not None
+      and dino_factory_calls[0][1].token == token)
+check("remote Grounding DINO skips local memory helper",
+      not _memory_calls,
+      _memory_calls)
 check("remote Grounding DINO processes images",
       len(fake_dino.paths) == 2, fake_dino.paths)
 check("remote Grounding DINO receives prefetched encoded images",
@@ -291,6 +277,7 @@ check("remote status includes timing summary",
 check("engine run stores remote device without URL or token",
       captured_configs
       and captured_configs[0][1].get("device") == "remote"
+      and "low_spec" not in captured_configs[0][1]
       and "remote_url" not in captured_configs[0][1]
       and "remote_token" not in captured_configs[0][1]
       and token not in str(captured_configs[0][1])
@@ -306,7 +293,7 @@ fake_dino.unloaded = False
 window.localGroundingDinoService = fake_dino_factory
 window._runBackgroundJob = run_now
 window.runGroundingDINO({
-    "prompts": ["cat"], "device": "remote", "low_spec": False,
+    "prompts": ["cat"], "device": "remote",
     "scope": "all",
 })
 window.localGroundingDinoService = orig_factory
@@ -363,7 +350,7 @@ window.mobileSamService = fake_sam_factory
 window._runBackgroundJob = run_now
 window.runMobileSam({
     "source": "existing", "labels": ["cat"], "device": "remote",
-    "low_spec": False, "remove_boxes": False,
+    "remove_boxes": False,
 })
 window.mobileSamService = orig_sam_factory
 window._runBackgroundJob = _orig_run_job

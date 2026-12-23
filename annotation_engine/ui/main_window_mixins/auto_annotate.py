@@ -3,7 +3,6 @@
 import logging
 import math
 import os
-from contextlib import nullcontext
 from typing import Optional, List, Mapping
 from PySide6.QtWidgets import QMessageBox
 from PySide6.QtCore import QSettings
@@ -40,7 +39,6 @@ from annotation_engine.services.model_manager import (
     mobile_sam_status,
 )
 from annotation_engine.services.device import (
-    DEVICE_CPU, gui_idle_thread_count, inference_threads, is_low_spec,
     is_remote_device, maybe_collect_memory,
 )
 from annotation_engine.services.remote_inference import (
@@ -1329,9 +1327,6 @@ class AutoAnnotateMixin:
                 "(Phase 2); choose a local device.",
             )
             return
-        if is_low_spec() and not is_remote_device(device):
-            # Match the device a low-spec run will use.
-            device = DEVICE_CPU
         dialog = self._auto_annotate_dialog
 
         def worker(progress_callback=None):
@@ -1397,9 +1392,6 @@ class AutoAnnotateMixin:
     def runYolo(self, options: dict):
         """Run YOLO with per-image write-back and resumable checkpoints.
 
-        The low-spec preset shrinks the input to 416 px and caps detections at
-        100, caps CPU threads and releases the model after the run; on a machine
-        the hardware profile flags as low-spec the device is forced to CPU.
         Every finished non-open image is written immediately, so an interrupted
         run keeps its progress and can resume from the remaining images.
         """
@@ -1419,7 +1411,6 @@ class AutoAnnotateMixin:
 
         conf = float(options.get('conf') or 0.25)
         iou = float(options.get('iou') or 0.45)
-        low_spec = bool(options.get('low_spec'))
         device = options.get('device') or 'auto'
         scope = options.get('scope') or 'current'
         resume = bool(options.get('resume'))
@@ -1439,7 +1430,6 @@ class AutoAnnotateMixin:
                 ]
                 conf = float(config.get('conf') or 0.25)
                 iou = float(config.get('iou') or 0.45)
-                low_spec = bool(config.get('low_spec'))
                 device = config.get('device') or 'auto'
                 scope_kind = config.get('scope_kind') or 'unannotated'
                 image_order = [
@@ -1463,11 +1453,6 @@ class AutoAnnotateMixin:
                 "Download it again or start over.",
             )
             return
-
-        if is_low_spec() and not is_remote_device(device):
-            # Safety: a weak machine stays on CPU regardless of saved settings.
-            device = DEVICE_CPU
-            low_spec = True
 
         # Persist pending edits before scope resolution and background writes.
         self._flushAutosave()
@@ -1513,7 +1498,6 @@ class AutoAnnotateMixin:
                 'labels': labels,
                 'conf': conf,
                 'iou': iou,
-                'low_spec': low_spec,
                 'device': device,
                 'scope_kind': scope_kind,
             }, image_order)
@@ -1533,86 +1517,80 @@ class AutoAnnotateMixin:
             resolver = self._remoteImageResolver(project_id)
             remote = bool(getattr(resolver, 'remote', False))
             try:
-                with inference_threads(low_spec):
-                    service = self.yoloService(model_path, device)
-                    try:
+                service = self.yoloService(model_path, device)
+                if progress_callback is not None:
+                    def load_report(percent, message):
+                        progress_callback(
+                            int(percent * 0.05), message
+                        )
+                else:
+                    load_report = None
+                # Fail fast on a missing/broken checkpoint instead of
+                # recording every image as failed.
+                service.load(load_report)
+                for i, task in enumerate(tasks):
+                    def report(percent, message, _i=i):
+                        overall = int(
+                            ((_i + percent / 100) / total) * 100
+                        )
                         if progress_callback is not None:
-                            def load_report(percent, message):
-                                progress_callback(
-                                    int(percent * 0.05), message
-                                )
-                        else:
-                            load_report = None
-                        # Fail fast on a missing/broken checkpoint instead of
-                        # recording every image as failed.
-                        service.load(load_report)
-                        for i, task in enumerate(tasks):
-                            def report(percent, message, _i=i):
-                                overall = int(
-                                    ((_i + percent / 100) / total) * 100
-                                )
-                                if progress_callback is not None:
-                                    progress_callback(overall, message)
+                            progress_callback(overall, message)
 
-                            filename = task['filename']
-                            if remote:
-                                report(
-                                    0,
-                                    f"Preparing {filename} "
-                                    f"({i + 1}/{total})…",
-                                )
-                            try:
-                                path = resolver(task.get('image'))
-                            except Exception as exc:
-                                logger.warning(
-                                    "Could not resolve image %s: %s",
-                                    filename, exc,
-                                )
-                                path = None
-                            if not path:
-                                unavailable.append(filename)
-                                continue
+                    filename = task['filename']
+                    if remote:
+                        report(
+                            0,
+                            f"Preparing {filename} "
+                            f"({i + 1}/{total})…",
+                        )
+                    try:
+                        path = resolver(task.get('image'))
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not resolve image %s: %s",
+                            filename, exc,
+                        )
+                        path = None
+                    if not path:
+                        unavailable.append(filename)
+                        continue
 
-                            try:
-                                shapes = service.predict(
-                                    path, labels, conf, iou, report,
-                                    low_spec=low_spec,
-                                )
-                            except (InterruptedError, RemoteAuthError, RemoteConfigError):
-                                raise
-                            except Exception as exc:
-                                logger.warning(
-                                    "YOLO failed on image %s: %s",
-                                    filename, exc,
-                                )
-                                failed.append(filename)
-                                continue
+                    try:
+                        shapes = service.predict(
+                            path, labels, conf, iou, report,
+                        )
+                    except (InterruptedError, RemoteAuthError, RemoteConfigError):
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "YOLO failed on image %s: %s",
+                            filename, exc,
+                        )
+                        failed.append(filename)
+                        continue
 
-                            image = get_image(task['image_id'])
-                            if image is None:
-                                continue
-                            if task['image_id'] == open_image_id:
-                                current_shapes = shapes
-                            else:
-                                if shapes:
-                                    annotation = get_annotation(
-                                        task['image_id']
-                                    )
-                                    existing = (
-                                        annotation['data'].get('shapes', [])
-                                        if annotation else []
-                                    )
-                                    self._saveShapesForImage(
-                                        image, list(existing) + shapes,
-                                    )
-                                    others_changed = True
-                                upsert_engine_done(
-                                    project_id, done_key,
-                                    task['image_id'],
-                                )
-                    finally:
-                        if low_spec:
-                            service.unload()
+                    image = get_image(task['image_id'])
+                    if image is None:
+                        continue
+                    if task['image_id'] == open_image_id:
+                        current_shapes = shapes
+                    else:
+                        if shapes:
+                            annotation = get_annotation(
+                                task['image_id']
+                            )
+                            existing = (
+                                annotation['data'].get('shapes', [])
+                                if annotation else []
+                            )
+                            self._saveShapesForImage(
+                                image, list(existing) + shapes,
+                            )
+                            others_changed = True
+                        upsert_engine_done(
+                            project_id, done_key,
+                            task['image_id'],
+                        )
             finally:
                 close = getattr(resolver, 'close', None)
                 if close is not None:
@@ -1625,7 +1603,6 @@ class AutoAnnotateMixin:
                 'others_changed': others_changed,
                 'failed': failed,
                 'unavailable': unavailable,
-                'low_spec': low_spec,
             }
 
         def on_done(result: dict):
@@ -1657,9 +1634,8 @@ class AutoAnnotateMixin:
             if rid is not None:
                 complete_engine_run(rid)
             done_count = len(engine_done_ids(project_id, done_key))
-            suffix = " (low-spec)" if result.get('low_spec') else ""
             self.status_bar.showMessage(
-                f"YOLO: {done_count} image(s) annotated{suffix}", 8000
+                f"YOLO: {done_count} image(s) annotated", 8000
             )
             self._reportUnavailableImages("YOLO", result)
             dialog = self._auto_annotate_dialog
@@ -1689,8 +1665,7 @@ class AutoAnnotateMixin:
 
     def _applyYoloResult(self, result: dict):
         """Add YOLO shapes; undoable on the current image, else a write."""
-        engine = "YOLO (low-spec)" if result.get('low_spec') else "YOLO"
-        self._applyGeneratedShapes(result, engine)
+        self._applyGeneratedShapes(result, "YOLO")
 
     def _applyYoloCurrent(self, shapes):
         """Apply the open image's detections through the canvas (undoable)."""
@@ -2931,20 +2906,20 @@ class AutoAnnotateMixin:
         return self.encryption.decrypt(encrypted) if encrypted else ''
 
     def localGroundingDinoService(
-        self, device: str = None, low_spec: bool = False, remote_config=None,
+        self, device: str = None, remote_config=None,
     ):
-        """Return the shared Grounding DINO service for a (device, preset)."""
+        """Return the shared Grounding DINO service for a device."""
         from annotation_engine.services.device import DEVICE_AUTO
 
         wanted = device or DEVICE_AUTO
         if is_remote_device(wanted):
             config = remote_config or self._remoteInferenceConfig()
             return RemoteGroundingDINOService(config)
-        key = (wanted, bool(low_spec))
+        key = wanted
         service = self._local_grounding_dino.get(key)
         if service is None:
             service = LocalGroundingDINOService(
-                device=wanted, low_spec=bool(low_spec), token=self._hfApiKey(),
+                device=wanted, token=self._hfApiKey(),
             )
             self._local_grounding_dino[key] = service
         return service
@@ -2952,9 +2927,6 @@ class AutoAnnotateMixin:
     def runGroundingDINO(self, options: dict):
         """Run Grounding DINO locally or on the remote worker with resume.
 
-        The low-spec preset shrinks input resolution and caps CPU threads; on
-        a machine the hardware profile flags as low-spec the device is forced
-        to CPU as a safety measure, unless the user explicitly chose remote.
         Every finished image is written immediately, so an interrupted run
         keeps its progress and can be resumed from the remaining unannotated
         images.
@@ -2968,7 +2940,6 @@ class AutoAnnotateMixin:
         if not prompts:
             return
         threshold = float(options.get('threshold') or 0.3)
-        low_spec = bool(options.get('low_spec'))
         device = options.get('device') or 'auto'
         scope = options.get('scope') or 'current'
         resume = bool(options.get('resume'))
@@ -2984,7 +2955,6 @@ class AutoAnnotateMixin:
                 config = run_record.get('config') or {}
                 prompts = [p for p in (config.get('prompts') or []) if p]
                 threshold = float(config.get('threshold') or 0.3)
-                low_spec = bool(config.get('low_spec'))
                 device = config.get('device') or 'auto'
                 scope_kind = config.get('scope_kind') or 'unannotated'
                 image_order = [int(i) for i in run_record.get('image_order') or []]
@@ -2999,14 +2969,6 @@ class AutoAnnotateMixin:
             remote_config = self._requireRemoteConfig(options)
             if remote_config is None:
                 return
-            # The remote GPU worker uses its own preset; local CPU tuning is
-            # meaningless and must not be recorded as a low-spec run.
-            low_spec = False
-
-        if is_low_spec() and not remote:
-            # Safety: a weak machine stays on CPU regardless of saved settings.
-            device = DEVICE_CPU
-            low_spec = True
 
         # Persist pending edits before scope resolution and background writes.
         self._flushAutosave()
@@ -3048,7 +3010,6 @@ class AutoAnnotateMixin:
             run_id = create_engine_run(project_id, engine, {
                 'prompts': prompts,
                 'threshold': threshold,
-                'low_spec': low_spec,
                 'device': device,
                 'scope_kind': scope_kind,
             }, image_order)
@@ -3062,228 +3023,212 @@ class AutoAnnotateMixin:
             unavailable: List[str] = []
             others_changed = False
             total = len(tasks)
-            thread_context = (
-                nullcontext() if remote else inference_threads(low_spec)
-            )
-            with thread_context:
-                service = (
-                    self.localGroundingDinoService(
-                        device, low_spec=low_spec,
-                        remote_config=remote_config,
-                    )
-                    if remote
-                    else self.localGroundingDinoService(
-                        device, low_spec=low_spec,
-                    )
+            service = (
+                self.localGroundingDinoService(
+                    device, remote_config=remote_config,
                 )
-                prefetcher = None
-                try:
-                    loop_tasks = tasks
-                    if remote:
-                        loop_tasks, unavailable = self._resolveJobTasks(
-                            tasks, project_id, progress_callback,
-                        )
-                        prefetcher = _build_remote_prefetcher(
-                            remote_config, loop_tasks,
-                        )
-                    resolver = None if remote else self._remoteImageResolver(
-                        project_id
+                if remote
+                else self.localGroundingDinoService(device)
+            )
+            prefetcher = None
+            try:
+                loop_tasks = tasks
+                if remote:
+                    loop_tasks, unavailable = self._resolveJobTasks(
+                        tasks, project_id, progress_callback,
                     )
-                    try:
-                        def _apply_task_detections(task, detections):
-                            nonlocal current_shapes, others_changed
-                            shapes = self._promptShapes(detections)
-                            if task['image_id'] == open_image_id:
-                                current_shapes = shapes
-                            else:
-                                if shapes:
-                                    image = get_image(task['image_id'])
-                                    annotation = get_annotation(
-                                        task['image_id']
-                                    )
-                                    existing = (
-                                        annotation['data'].get('shapes', [])
-                                        if annotation else []
-                                    )
-                                    self._saveShapesForImage(
-                                        image, list(existing) + shapes,
-                                    )
-                                    others_changed = True
-                                upsert_engine_done(
-                                    project_id, engine,
-                                    task['image_id'],
-                                )
-
-                        if remote:
-                            chunk_size = max(1, int(remote_config.batch_size))
-
-                            for start in range(0, len(loop_tasks), chunk_size):
-                                chunk = loop_tasks[start:start + chunk_size]
-                                chunk_len = len(chunk)
-
-                                def chunk_report(percent, message,
-                                                 _start=start,
-                                                 _len=chunk_len):
-                                    overall = int(
-                                        ((_start + (percent / 100.0) * _len)
-                                         / total) * 100
-                                    )
-                                    if progress_callback is not None:
-                                        progress_callback(overall, message)
-
-                                chunk_report(
-                                    0,
-                                    f"Running Grounding DINO remote batch "
-                                    f"({chunk_len} image(s))…",
-                                )
-                                items = []
-                                tasks_by_id = {}
-                                for task in chunk:
-                                    try:
-                                        encoded = _take_remote_image(prefetcher, task, remote_config)
-                                    except InterruptedError:
-                                        raise
-                                    except RemoteImageError as exc:
-                                        logger.warning(
-                                            "Could not prepare image %s: %s",
-                                            task['filename'], exc,
-                                        )
-                                        failed.append(task['filename'])
-                                        _recordRemoteOutcome(
-                                            telemetry, ok=False,
-                                        )
-                                        continue
-                                    request_id = str(task['image_id'])
-                                    items.append({
-                                        'request_id': request_id,
-                                        'encoded': encoded,
-                                        'image_path': task.get('image_path'),
-                                    })
-                                    tasks_by_id[request_id] = task
-                                if not items:
-                                    continue
-
-                                try:
-                                    batch_results = service.detect_batch(
-                                        items, prompts, threshold,
-                                        chunk_report,
-                                    )
-                                except (
-                                    InterruptedError, RemoteInferenceError,
-                                ):
-                                    raise
-                                except Exception as exc:
-                                    logger.warning(
-                                        "Grounding DINO remote batch failed "
-                                        "(%d image(s)): %s",
-                                        len(items), exc,
-                                    )
-                                    for task in tasks_by_id.values():
-                                        failed.append(task['filename'])
-                                        _recordRemoteOutcome(
-                                            telemetry, ok=False,
-                                        )
-                                    continue
-
-                                for task in chunk:
-                                    request_id = str(task['image_id'])
-                                    if request_id not in tasks_by_id:
-                                        continue
-                                    result = batch_results.get(request_id)
-                                    if not isinstance(result, Mapping) or (
-                                        result.get('status') != 'ok'
-                                    ):
-                                        error = (
-                                            result.get('error')
-                                            if isinstance(result, Mapping)
-                                            else None
-                                        )
-                                        logger.warning(
-                                            "Grounding DINO failed on "
-                                            "image %s: %s",
-                                            task['filename'],
-                                            error or "remote batch error",
-                                        )
-                                        failed.append(task['filename'])
-                                        _recordRemoteOutcome(
-                                            telemetry, ok=False,
-                                        )
-                                        continue
-                                    _recordRemoteOutcome(
-                                        telemetry, ok=True,
-                                        timing=result.get('timing'),
-                                    )
-                                    _apply_task_detections(
-                                        task, result.get('detections') or [],
-                                    )
+                    prefetcher = _build_remote_prefetcher(
+                        remote_config, loop_tasks,
+                    )
+                resolver = None if remote else self._remoteImageResolver(
+                    project_id
+                )
+                try:
+                    def _apply_task_detections(task, detections):
+                        nonlocal current_shapes, others_changed
+                        shapes = self._promptShapes(detections)
+                        if task['image_id'] == open_image_id:
+                            current_shapes = shapes
                         else:
-                            for i, task in enumerate(loop_tasks):
-                                # Reclaim garbage between images so a low-RAM
-                                # machine stays clear of the OS OOM killer.
-                                maybe_collect_memory()
+                            if shapes:
+                                image = get_image(task['image_id'])
+                                annotation = get_annotation(
+                                    task['image_id']
+                                )
+                                existing = (
+                                    annotation['data'].get('shapes', [])
+                                    if annotation else []
+                                )
+                                self._saveShapesForImage(
+                                    image, list(existing) + shapes,
+                                )
+                                others_changed = True
+                            upsert_engine_done(
+                                project_id, engine,
+                                task['image_id'],
+                            )
 
-                                # CPU low-spec: widen the thread pool while the
-                                # GUI is idle, and shrink it back if the user
-                                # starts interacting so the UI stays responsive.
-                                retune = getattr(service, 'retune_threads', None)
-                                if (low_spec and retune is not None
-                                        and getattr(service, 'device', None)
-                                        == DEVICE_CPU):
-                                    retune(gui_idle_thread_count(), total - i)
+                    if remote:
+                        chunk_size = max(1, int(remote_config.batch_size))
 
-                                def report(percent, message, _i=i):
-                                    overall = int(
-                                        ((_i + percent / 100) / total) * 100
-                                    )
-                                    if progress_callback is not None:
-                                        progress_callback(overall, message)
+                        for start in range(0, len(loop_tasks), chunk_size):
+                            chunk = loop_tasks[start:start + chunk_size]
+                            chunk_len = len(chunk)
 
+                            def chunk_report(percent, message,
+                                             _start=start,
+                                             _len=chunk_len):
+                                overall = int(
+                                    ((_start + (percent / 100.0) * _len)
+                                     / total) * 100
+                                )
+                                if progress_callback is not None:
+                                    progress_callback(overall, message)
+
+                            chunk_report(
+                                0,
+                                f"Running Grounding DINO remote batch "
+                                f"({chunk_len} image(s))…",
+                            )
+                            items = []
+                            tasks_by_id = {}
+                            for task in chunk:
                                 try:
-                                    path = resolver(task.get('image'))
-                                except Exception as exc:
-                                    logger.warning(
-                                        "Could not resolve image %s: %s",
-                                        task['filename'], exc,
-                                    )
-                                    path = None
-                                if not path:
-                                    unavailable.append(task['filename'])
-                                    continue
-
-                                try:
-                                    detections = service.detect(
-                                        path, prompts, threshold, report,
-                                    )
-                                except (
-                                    InterruptedError, RemoteAuthError,
-                                    RemoteConfigError,
-                                ):
+                                    encoded = _take_remote_image(prefetcher, task, remote_config)
+                                except InterruptedError:
                                     raise
-                                except Exception as exc:
+                                except RemoteImageError as exc:
                                     logger.warning(
-                                        "Grounding DINO failed on image %s: %s",
+                                        "Could not prepare image %s: %s",
                                         task['filename'], exc,
                                     )
                                     failed.append(task['filename'])
-                                    _recordRemoteOutcome(telemetry, ok=False)
+                                    _recordRemoteOutcome(
+                                        telemetry, ok=False,
+                                    )
+                                    continue
+                                request_id = str(task['image_id'])
+                                items.append({
+                                    'request_id': request_id,
+                                    'encoded': encoded,
+                                    'image_path': task.get('image_path'),
+                                })
+                                tasks_by_id[request_id] = task
+                            if not items:
+                                continue
+
+                            try:
+                                batch_results = service.detect_batch(
+                                    items, prompts, threshold,
+                                    chunk_report,
+                                )
+                            except (
+                                InterruptedError, RemoteInferenceError,
+                            ):
+                                raise
+                            except Exception as exc:
+                                logger.warning(
+                                    "Grounding DINO remote batch failed "
+                                    "(%d image(s)): %s",
+                                    len(items), exc,
+                                )
+                                for task in tasks_by_id.values():
+                                    failed.append(task['filename'])
+                                    _recordRemoteOutcome(
+                                        telemetry, ok=False,
+                                    )
+                                continue
+
+                            for task in chunk:
+                                request_id = str(task['image_id'])
+                                if request_id not in tasks_by_id:
+                                    continue
+                                result = batch_results.get(request_id)
+                                if not isinstance(result, Mapping) or (
+                                    result.get('status') != 'ok'
+                                ):
+                                    error = (
+                                        result.get('error')
+                                        if isinstance(result, Mapping)
+                                        else None
+                                    )
+                                    logger.warning(
+                                        "Grounding DINO failed on "
+                                        "image %s: %s",
+                                        task['filename'],
+                                        error or "remote batch error",
+                                    )
+                                    failed.append(task['filename'])
+                                    _recordRemoteOutcome(
+                                        telemetry, ok=False,
+                                    )
                                     continue
                                 _recordRemoteOutcome(
                                     telemetry, ok=True,
-                                    timing=getattr(
-                                        service, 'last_timing', None,
-                                    ),
+                                    timing=result.get('timing'),
                                 )
-                                _apply_task_detections(task, detections)
-                    finally:
-                        if resolver is not None:
-                            close = getattr(resolver, 'close', None)
-                            if close is not None:
-                                close()
+                                _apply_task_detections(
+                                    task, result.get('detections') or [],
+                                )
+                    else:
+                        for i, task in enumerate(loop_tasks):
+                            # Reclaim garbage between images so a low-RAM
+                            # machine stays clear of the OS OOM killer.
+                            maybe_collect_memory()
+
+                            def report(percent, message, _i=i):
+                                overall = int(
+                                    ((_i + percent / 100) / total) * 100
+                                )
+                                if progress_callback is not None:
+                                    progress_callback(overall, message)
+
+                            try:
+                                path = resolver(task.get('image'))
+                            except Exception as exc:
+                                logger.warning(
+                                    "Could not resolve image %s: %s",
+                                    task['filename'], exc,
+                                )
+                                path = None
+                            if not path:
+                                unavailable.append(task['filename'])
+                                continue
+
+                            try:
+                                detections = service.detect(
+                                    path, prompts, threshold, report,
+                                )
+                            except (
+                                InterruptedError, RemoteAuthError,
+                                RemoteConfigError,
+                            ):
+                                raise
+                            except Exception as exc:
+                                logger.warning(
+                                    "Grounding DINO failed on image %s: %s",
+                                    task['filename'], exc,
+                                )
+                                failed.append(task['filename'])
+                                _recordRemoteOutcome(telemetry, ok=False)
+                                continue
+                            _recordRemoteOutcome(
+                                telemetry, ok=True,
+                                timing=getattr(
+                                    service, 'last_timing', None,
+                                ),
+                            )
+                            _apply_task_detections(task, detections)
                 finally:
-                    if prefetcher is not None:
-                        prefetcher.close()
-                    if remote or low_spec:
-                        service.unload()
+                    if resolver is not None:
+                        close = getattr(resolver, 'close', None)
+                        if close is not None:
+                            close()
+            finally:
+                if prefetcher is not None:
+                    prefetcher.close()
+                if remote:
+                    service.unload()
             return {
                 'run_id': run_id,
                 'current_shapes': current_shapes,
@@ -3291,7 +3236,6 @@ class AutoAnnotateMixin:
                 'others_changed': others_changed,
                 'failed': failed,
                 'unavailable': unavailable,
-                'low_spec': low_spec,
                 'remote_timing': telemetry,
             }
 
@@ -3308,9 +3252,8 @@ class AutoAnnotateMixin:
             if rid is not None:
                 complete_engine_run(rid)
             done_count = len(engine_done_ids(project_id, engine))
-            suffix = " (low-spec)" if result.get('low_spec') else ""
             self.status_bar.showMessage(
-                f"Grounding DINO: {done_count} image(s) annotated{suffix}",
+                f"Grounding DINO: {done_count} image(s) annotated",
                 8000,
             )
             self._reportUnavailableImages("Grounding DINO", result)

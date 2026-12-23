@@ -108,7 +108,7 @@ CREATE TABLE IF NOT EXISTS engine_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     engine TEXT NOT NULL,
-    config TEXT NOT NULL,   -- JSON: prompts, threshold, low_spec, device, scope_kind
+    config TEXT NOT NULL,   -- JSON: prompts, threshold, device, scope_kind (legacy low_spec ignored)
     image_order TEXT NOT NULL,  -- JSON: ordered list of image ids
     total_count INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'running',  -- 'running' | 'completed' | 'cancelled'

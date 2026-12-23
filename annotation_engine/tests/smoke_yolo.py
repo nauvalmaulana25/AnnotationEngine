@@ -16,11 +16,10 @@ import annotation_engine.core.database as dbm
 dbm.DATABASE_PATH = config.DATABASE_PATH
 
 import numpy as np
-from PySide6.QtCore import QEventLoop, QSettings, QTimer
+from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QApplication
 
-from annotation_engine.services.device import HardwareProfile
 
 app = QApplication([])
 failures = []
@@ -42,8 +41,8 @@ def wait(ms=300):
 
 # ------------------------------------------------------- service conversion
 from annotation_engine.services.yolo_service import (
-    COCO_KEYPOINTS, LOW_SPEC_IMGSZ, LOW_SPEC_MAX_DET, STANDARD_IMGSZ,
-    STANDARD_MAX_DET, YOLOService, predict_options, yolo_engine_key,
+    COCO_KEYPOINTS, STANDARD_IMGSZ, STANDARD_MAX_DET, YOLOService,
+    predict_options, yolo_engine_key,
 )
 
 check("COCO-17 keypoint names hardcoded", len(COCO_KEYPOINTS) == 17,
@@ -209,24 +208,11 @@ check("standard preset passes 640 / 300",
       fake.calls and fake.calls[0]["imgsz"] == STANDARD_IMGSZ
       and fake.calls[0]["max_det"] == STANDARD_MAX_DET, fake.calls)
 
-service._model = _FakeModel()
-low_shapes = service.predict(
-    "/tmp/img.png", ["person"], 0.5, 0.4, low_spec=True
-)
-check("low-spec preset passes 416 / 100",
-      service._model.calls
-      and service._model.calls[0]["imgsz"] == LOW_SPEC_IMGSZ
-      and service._model.calls[0]["max_det"] == LOW_SPEC_MAX_DET,
-      service._model.calls)
-check("low-spec input is stride aligned",
-      LOW_SPEC_IMGSZ % 32 == 0, LOW_SPEC_IMGSZ)
-check("predict_options switch on low_spec",
-      predict_options(False) == {
+check("predict_options always uses standard 640 / 300",
+      predict_options() == {
           "imgsz": STANDARD_IMGSZ, "max_det": STANDARD_MAX_DET,
-      }
-      and predict_options(True) == {
-          "imgsz": LOW_SPEC_IMGSZ, "max_det": LOW_SPEC_MAX_DET,
-      })
+      },
+      predict_options())
 check("engine key is per checkpoint",
       yolo_engine_key("/models/yolo11n-seg.pt") == "yolo:yolo11n-seg.pt"
       and yolo_engine_key("") == "yolo",
@@ -317,7 +303,6 @@ from annotation_engine.ui.dialogs.auto_annotate import (
     AutoAnnotateDialog, YOLO_SCOPE_CURRENT, YOLO_SCOPE_SELECTED,
     YOLO_SCOPE_UNANNOTATED, YOLO_SCOPE_ALL,
 )
-from annotation_engine.ui.dialogs.auto_annotate import performance as yolo_perf
 
 # Keep the preset checks deterministic: no local YOLO weights, and preset
 # placeholders point at a path that cannot exist.
@@ -334,9 +319,8 @@ check("YOLO offers a disabled selected-images scope",
           YOLO_SCOPE_ALL]
       and not dialog.yolo_scope.model().item(1).isEnabled(),
       [dialog.yolo_scope.itemData(i) for i in range(dialog.yolo_scope.count())])
-check("YOLO tab has the shared performance control",
-      hasattr(dialog, "yolo_performance")
-      and hasattr(dialog.yolo_performance, "isLowSpec"))
+check("YOLO tab no longer has a performance control",
+      not hasattr(dialog, "yolo_performance"))
 
 dialog.setYoloModelInfo("detect", {0: "person", 1: "car"})
 check("YOLO label checkboxes populate from model names",
@@ -475,9 +459,7 @@ s2 = window.yoloService("/m/yolo11n.pt", "cpu")
 s3 = window.yoloService("/m/yolo11n.pt", "cuda:0")
 check("yolo service cached by path+device", s1 is s2 and s1 is not s3)
 
-# ------------------------------------------------- YOLO run: low-spec + resume
-from contextlib import contextmanager
-
+# ------------------------------------------------- YOLO run + resume
 stale_image = dict(dbm.get_image(image_ids[1]))
 stale_image["width"] = None
 stale_image["height"] = None
@@ -508,10 +490,10 @@ class FakeYoloService:
         return {"task": "detect", "names": {0: "person"}}
 
     def predict(self, image_path, labels, conf, iou,
-                progress_callback=None, *, low_spec=False):
+                progress_callback=None):
         self.calls.append({
             "path": str(image_path), "labels": list(labels),
-            "conf": conf, "iou": iou, "low_spec": low_spec,
+            "conf": conf, "iou": iou,
         })
         if self.fail_on is not None and len(self.calls) == self.fail_on:
             raise InterruptedError("Job cancelled")
@@ -523,19 +505,8 @@ class FakeYoloService:
         self.unloaded += 1
 
 
-thread_flags = []
-
-
-@contextmanager
-def fake_inference_threads(low_spec):
-    thread_flags.append(low_spec)
-    yield
-
-
 real_run_job = window._runBackgroundJob
 real_yolo_service = window.yoloService
-real_is_low = mw_auto.is_low_spec
-real_threads = mw_auto.inference_threads
 run_results = []
 run_errors = []
 
@@ -554,10 +525,8 @@ def run_yolo_now(job_type, worker, on_done, on_error, title=""):
 
 
 window._runBackgroundJob = run_yolo_now
-mw_auto.inference_threads = fake_inference_threads
 window.annotations_dirty = False
 
-# Low-spec on weak hardware forces CPU, thread cap and unload.
 model_key = yolo_engine_key(str(run_model))
 other_key = yolo_engine_key(str(run_model_b))
 dbm.clear_engine_done(project_id, model_key)
@@ -580,55 +549,8 @@ check("unannotated scope is not per checkpoint",
       window._resolveScopeImageIds(
           "unannotated", engine=other_key
       ))
-made_devices = []
-low_service = FakeYoloService()
 
-
-def low_service_factory(path, device=None):
-    made_devices.append(device)
-    return low_service
-
-
-window.yoloService = low_service_factory
-mw_auto.is_low_spec = lambda: True
-thread_flags.clear()
-window.runYolo({
-    "model_path": str(run_model), "labels": ["person"],
-    "conf": 0.3, "iou": 0.4, "scope": "all",
-    "device": "cuda:0", "low_spec": False,
-})
-check("low-spec YOLO forces CPU on weak hardware",
-      made_devices == ["cpu"], made_devices)
-check("low-spec YOLO predicts with the preset",
-      len(low_service.calls) == 2
-      and all(c["low_spec"] for c in low_service.calls),
-      low_service.calls)
-check("low-spec YOLO caps CPU threads",
-      thread_flags == [True], thread_flags)
-check("low-spec YOLO unloads the model",
-      low_service.unloaded == 1, low_service.unloaded)
-check("low-spec YOLO marks every image done",
-      dbm.engine_done_ids(project_id, model_key) == set(image_ids),
-      dbm.engine_done_ids(project_id, model_key))
-check("low-spec YOLO completes its run record",
-      dbm.get_resumable_engine_run(project_id, "yolo") is None)
-status = window.status_bar.currentMessage()
-check("low-spec YOLO status names the preset",
-      "YOLO:" in status and "(low-spec)" in status, status)
-check("unannotated scope skips images with saved shapes",
-      window._resolveScopeImageIds(
-          "unannotated", engine=model_key
-      ) == [], "expected none")
-check("unannotated scope ignores checkpoint bookkeeping",
-      window._resolveScopeImageIds(
-          "unannotated", engine=other_key
-      ) == [], "expected none")
-
-# Standard run keeps the chosen device and does not unload.
-mw_auto.is_low_spec = lambda: False
-dbm.clear_engine_done(project_id, model_key)
 std_devices = []
-thread_flags.clear()
 std_service = FakeYoloService()
 
 
@@ -641,16 +563,30 @@ window.yoloService = std_service_factory
 window.runYolo({
     "model_path": str(run_model), "labels": ["person"],
     "conf": 0.3, "iou": 0.4, "scope": "all",
-    "device": "cuda:0", "low_spec": False,
+    "device": "cuda:0",
 })
-check("standard YOLO keeps the chosen device",
+check("YOLO keeps the chosen device",
       std_devices == ["cuda:0"], std_devices)
-check("standard YOLO predicts without low-spec",
-      len(std_service.calls) == 2
-      and not any(c["low_spec"] for c in std_service.calls),
-      std_service.calls)
-check("standard YOLO does not unload",
+check("YOLO predicts every image",
+      len(std_service.calls) == 2, std_service.calls)
+check("YOLO does not unload after a run",
       std_service.unloaded == 0, std_service.unloaded)
+check("YOLO marks every image done",
+      dbm.engine_done_ids(project_id, model_key) == set(image_ids),
+      dbm.engine_done_ids(project_id, model_key))
+check("YOLO completes its run record",
+      dbm.get_resumable_engine_run(project_id, "yolo") is None)
+status = window.status_bar.currentMessage()
+check("YOLO status reports count without low-spec suffix",
+      "YOLO:" in status and "(low-spec)" not in status, status)
+check("unannotated scope skips images with saved shapes",
+      window._resolveScopeImageIds(
+          "unannotated", engine=model_key
+      ) == [], "expected none")
+check("unannotated scope ignores checkpoint bookkeeping",
+      window._resolveScopeImageIds(
+          "unannotated", engine=other_key
+      ) == [], "expected none")
 
 # Cancel after the first non-open image keeps progress and resumes.
 dbm.clear_engine_done(project_id, model_key)
@@ -658,7 +594,6 @@ ordered_ids = [img["id"] for img in dbm.get_project_images(project_id)]
 window.annotations_dirty = False
 window.loadImage(ordered_ids[1])
 app.processEvents()
-thread_flags.clear()
 cancel_service = FakeYoloService(fail_on=2)
 window.yoloService = lambda path, device=None: cancel_service
 critical_before = len([m for m in _messages if m[0] == "critical"])
@@ -666,7 +601,7 @@ run_errors.clear()
 window.runYolo({
     "model_path": str(run_model), "labels": ["person"],
     "conf": 0.3, "iou": 0.4, "scope": "all",
-    "device": "cpu", "low_spec": False,
+    "device": "cpu",
 })
 check("cancelled YOLO keeps finished images",
       dbm.engine_done_ids(project_id, model_key) == {ordered_ids[0]},
@@ -685,7 +620,7 @@ window.yoloService = lambda path, device=None: resume_service
 window.runYolo({
     "model_path": str(run_model), "labels": ["person"],
     "conf": 0.3, "iou": 0.4, "scope": "unannotated",
-    "device": "cpu", "low_spec": False, "resume": True,
+    "device": "cpu", "resume": True,
 })
 resumed_paths = [Path(c["path"]).name for c in resume_service.calls]
 remaining = dbm.get_image(ordered_ids[1])["filename"]
@@ -699,8 +634,6 @@ check("YOLO resume completes the run record",
 
 window._runBackgroundJob = real_run_job
 window.yoloService = real_yolo_service
-mw_auto.is_low_spec = real_is_low
-mw_auto.inference_threads = real_threads
 window.loadImage(image_ids[0])
 
 # Download wiring: the dialog signal becomes a managed 'yolo_download' job.
@@ -763,26 +696,18 @@ check("download handler clears the running state",
 window.annotations_dirty = False
 window.close()
 
-# -------------------------------------------- dialog: performance + scope
+# -------------------------------------------- dialog: scope + legacy resume
 real_list_yolo = yolo_tab_mod.list_yolo_models
 real_yolo_model_path = yolo_tab_mod.yolo_model_path
 yolo_tab_mod.list_yolo_models = lambda: [str(run_model), str(run_model_b)]
 yolo_tab_mod.yolo_model_path = (
     lambda name: TMP / "no-models" / Path(name).name
 )
-real_perf_is_low = yolo_perf.is_low_spec
-real_perf_profile = yolo_perf.detect_hardware_profile
-QSettings().remove("auto_annotate/yolo_performance")
 
-yolo_perf.is_low_spec = lambda profile=None: False
-yolo_perf.detect_hardware_profile = lambda: HardwareProfile(
-    True, False, 6.0, 16.0, 8,
-)
 dialog = AutoAnnotateDialog(project_id=project_id)
 app.processEvents()
-check("standard machine unlocks YOLO performance",
-      dialog.yolo_performance.combo.isEnabled()
-      and not dialog.yolo_performance.isLowSpec())
+check("YOLO tab no longer has the performance control",
+      not hasattr(dialog, "yolo_performance"))
 unannotated_index = dialog.yolo_scope.findData(YOLO_SCOPE_UNANNOTATED)
 check("unannotated scope shows saved-shape count",
       dialog.yolo_scope.itemText(unannotated_index)
@@ -813,35 +738,14 @@ check("unannotated count refreshes from saved shapes",
 dialog.setYoloModelInfo("detect", {0: "person"})
 emitted = []
 dialog.runYolo.connect(emitted.append)
-dialog.yolo_performance.combo.setCurrentIndex(
-    dialog.yolo_performance.combo.findData("low_spec")
-)
 dialog._emitRunYolo()
-check("YOLO run payload carries low_spec",
-      emitted and emitted[0].get("low_spec") is True, emitted)
+check("YOLO run payload omits removed low_spec key",
+      emitted and "low_spec" not in emitted[0], emitted)
 dialog.close()
 
-dialog2 = AutoAnnotateDialog(project_id=project_id)
-app.processEvents()
-check("YOLO performance choice is remembered",
-      dialog2.yolo_performance.isLowSpec())
-dialog2.close()
-QSettings().setValue("auto_annotate/yolo_performance", "standard")
-
-# Weak hardware locks the YOLO preset; resume restores the saved settings.
-yolo_perf.is_low_spec = lambda profile=None: True
-yolo_perf.detect_hardware_profile = lambda: HardwareProfile(
-    False, False, None, 16.0, 8,
-)
+# Legacy interrupted runs may still carry low_spec; resume ignores it.
 dialog3 = AutoAnnotateDialog(project_id=project_id)
 app.processEvents()
-check("weak machine locks YOLO performance",
-      not dialog3.yolo_performance.combo.isEnabled()
-      and dialog3.yolo_performance.isLowSpec())
-dialog3.setYoloRunning(True)
-dialog3.setYoloRunning(False)
-check("locked performance stays disabled after a run",
-      not dialog3.yolo_performance.combo.isEnabled())
 resume_payloads = []
 dialog3.runYolo.connect(resume_payloads.append)
 dialog3._startYoloResume({
@@ -852,7 +756,7 @@ check("resume restores the saved run settings",
       resume_payloads
       and resume_payloads[0].get("resume") is True
       and resume_payloads[0].get("scope") == "unannotated"
-      and resume_payloads[0].get("low_spec") is True
+      and "low_spec" not in resume_payloads[0]
       and resume_payloads[0].get("model_path") == str(run_model)
       and resume_payloads[0].get("labels") == ["person"],
       resume_payloads)
@@ -860,8 +764,6 @@ dialog3.close()
 
 yolo_tab_mod.list_yolo_models = real_list_yolo
 yolo_tab_mod.yolo_model_path = real_yolo_model_path
-yolo_perf.is_low_spec = real_perf_is_low
-yolo_perf.detect_hardware_profile = real_perf_profile
 
 print()
 if failures:

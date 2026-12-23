@@ -159,7 +159,7 @@ QSettings().setValue(ri.REMOTE_URL_SETTING_KEY, "https://worker.example.com")
 QSettings().setValue(ri.REMOTE_TOKEN_SETTING_KEY, "")
 fake = FakeBatchDino()
 window.localGroundingDinoService = (
-    lambda device=None, low_spec=False, remote_config=None: fake
+    lambda device=None, remote_config=None: fake
 )
 
 # ------------------------------------------------- chunking 5 images -> 4 + 1
@@ -167,7 +167,7 @@ pid, ids, names = new_project("BATCH_CTL", count=5)
 messages.clear()
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "all",
-    "device": "remote", "low_spec": False,
+    "device": "remote",
 })
 check("remote Grounding DINO chunks tasks into batches of at most 4",
       fake.batch_sizes == [4, 1], fake.batch_sizes)
@@ -188,12 +188,12 @@ pid, ids, names = new_project("BATCH_ERR", count=5)
 fake = FakeBatchDino()
 fake.behavior[names[1]] = "error"
 window.localGroundingDinoService = (
-    lambda device=None, low_spec=False, remote_config=None: fake
+    lambda device=None, remote_config=None: fake
 )
 messages.clear()
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "all",
-    "device": "remote", "low_spec": False,
+    "device": "remote",
 })
 check("one batch item error does not stop other items",
       fake.batch_sizes == [4, 1]
@@ -212,12 +212,12 @@ pid, ids, names = new_project("BATCH_AUTH", count=5)
 fake = FakeBatchDino()
 fake.behavior[names[4]] = "auth"
 window.localGroundingDinoService = (
-    lambda device=None, low_spec=False, remote_config=None: fake
+    lambda device=None, remote_config=None: fake
 )
 messages.clear()
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "all",
-    "device": "remote", "low_spec": False,
+    "device": "remote",
 })
 check("auth failure in a later chunk aborts the job",
       fake.batch_sizes == [4, 1]
@@ -235,11 +235,11 @@ check("auth abort is resumable and shows a fatal dialog",
 # Resume finishes the remaining image.
 fake = FakeBatchDino()
 window.localGroundingDinoService = (
-    lambda device=None, low_spec=False, remote_config=None: fake
+    lambda device=None, remote_config=None: fake
 )
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "unannotated",
-    "device": "remote", "low_spec": False, "resume": True,
+    "device": "remote", "resume": True,
 })
 check("resume after batch auth failure processes only remaining image",
       fake.batch_sizes == [1]
@@ -311,7 +311,7 @@ window.mobileSamService = (
 messages.clear()
 window.runMobileSam({
     "source": "all", "labels": ["cat"], "device": "remote",
-    "low_spec": False, "remove_boxes": False,
+    "remove_boxes": False,
 })
 window.mobileSamService = None  # restored below
 check("remote MobileSAM chunks 5 images into batches of 4 and 1",
@@ -496,7 +496,7 @@ class PerfDino(FakeBatchDino):
 perf_fake = PerfDino()
 
 
-def perf_factory(device=None, low_spec=False, remote_config=None):
+def perf_factory(device=None, remote_config=None):
     perf_configs.append(remote_config)
     return perf_fake
 
@@ -504,7 +504,7 @@ def perf_factory(device=None, low_spec=False, remote_config=None):
 window.localGroundingDinoService = perf_factory
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "all",
-    "device": "remote", "low_spec": False,
+    "device": "remote",
 })
 check("controller applies batch_size and performance settings",
       perf_configs

@@ -11,6 +11,11 @@ from typing import Optional
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+# Set CPU thread env vars before torch/OpenMP/Qt helpers can be imported.
+from annotation_engine.services.device import set_cpu_thread_env
+
+set_cpu_thread_env()
+
 # Import compiled resources
 import annotation_engine.resources.icons_rc
 
@@ -46,7 +51,6 @@ def setup_logging():
     # Reduce noise from third-party libraries
     logging.getLogger('PIL').setLevel(logging.WARNING)
     logging.getLogger('transformers').setLevel(logging.WARNING)
-    logging.getLogger('onnxruntime').setLevel(logging.WARNING)
     logging.getLogger('torch').setLevel(logging.WARNING)
 
 

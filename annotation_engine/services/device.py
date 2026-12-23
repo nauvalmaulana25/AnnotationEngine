@@ -7,9 +7,6 @@ services package) stays cheap at application startup.
 """
 import logging
 import os
-import sys
-import time
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -35,8 +32,10 @@ class DeviceOption:
 
 def _torch():
     """Import torch on demand; it costs seconds to load."""
+    set_cpu_thread_env()
     import torch
 
+    _apply_torch_thread_safeguard(torch)
     return torch
 
 
@@ -77,23 +76,18 @@ def cuda_memory_gb(index: int = 0) -> Optional[float]:
     return _cuda_memory_gb(index)
 
 
-@dataclass(frozen=True)
-class HardwareProfile:
-    """What the machine looks like for auto-annotation sizing decisions."""
-
-    has_cuda: bool
-    has_mps: bool
-    vram_gb: Optional[float]
-    ram_gb: float
-    cpu_count: int
-
-
-# Thresholds that decide the low-spec preset. Kept as constants so they are
-# cheap to tune without touching the detection logic.
-LOW_SPEC_MIN_VRAM_GB = 4.0
-LOW_SPEC_MIN_RAM_GB = 8.0
-# Worker-side CPU thread cap in low-spec mode, leaving a core free for the UI.
-LOW_SPEC_MAX_THREADS = 4
+# CPU thread safeguard. Local CPU inference is capped in tiers so a laptop
+# stays responsive and does not run every core hot: small machines get the
+# conservative 1-2 thread range, larger machines get half their cores up to
+# a hard ceiling of 8.
+CPU_SAFE_THREAD_CAP = 2
+CPU_MULTICORE_THREAD_CAP = 8
+CPU_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
 
 
 def _available_cpus() -> int:
@@ -109,138 +103,76 @@ def _available_cpus() -> int:
         return os.cpu_count() or 1
 
 
-def low_spec_thread_count() -> int:
-    """CPU thread cap used in low-spec mode, leaving a core for the UI."""
-    cpu_count = _available_cpus()
-    return max(1, min(cpu_count - 1, LOW_SPEC_MAX_THREADS))
+def cpu_thread_limit() -> int:
+    """Return the static CPU inference thread cap for this machine.
 
-
-# Adaptive CPU-thread governor for the GUI-idle case. While the user is
-# interacting we keep the conservative low-spec cap so the UI stays responsive;
-# once the GUI has been idle for a moment, inference may widen to all cores but
-# one (the Qt event loop still needs a core). Both caps are derived from the
-# actual core count: a 2-core laptop never gets 4 threads.
-UI_ACTIVE_THREADS = LOW_SPEC_MAX_THREADS
-GUI_IDLE_THRESHOLD_S = 1.5
-# A regime switch must stay stable this long before we report it, so a single
-# click during a batch cannot thrash the ONNX session's thread pool.
-THREAD_SWITCH_SETTLE_S = 2.0
-
-_gui_last_input: Optional[float] = None
-_desired_threads: Optional[int] = None
-_desired_since: float = 0.0
-_reported_threads: int = low_spec_thread_count()
-
-
-def ui_active_thread_count() -> int:
-    """Thread cap while the user is interacting: the low-spec worker cap."""
-    return low_spec_thread_count()
-
-
-def ui_idle_thread_count() -> int:
-    """Thread cap used when the GUI is idle: at most half the available CPUs.
-
-    Kept conservative so sustained inference on a weak laptop doesn't run all
-    cores hot. Never below the active cap, so 8-thread or smaller machines see
-    no widening.
+    <= 4 cores: leave at least one core free, capped at 2 threads.
+    > 4 cores: half the available cores, capped at 8 threads.
     """
-    return max(ui_active_thread_count(), _available_cpus() // 2)
+    cores = _available_cpus()
+    if cores <= 4:
+        return max(1, min(cores - 1, CPU_SAFE_THREAD_CAP))
+    return min(cores // 2, CPU_MULTICORE_THREAD_CAP)
 
 
-def set_gui_last_input(timestamp: Optional[float] = None) -> None:
-    """Record when the user last interacted with the GUI.
-
-    The UI layer feeds ``time.monotonic()`` timestamps here; keeping the
-    policy free of Qt makes it cheap to unit test with fake clocks.
-    """
-    global _gui_last_input
-    _gui_last_input = time.monotonic() if timestamp is None else float(timestamp)
+_torch_threads_configured = False
 
 
-def gui_last_input() -> Optional[float]:
-    """Last deliberate GUI input timestamp, or ``None`` before any input."""
-    return _gui_last_input
+def set_cpu_thread_env() -> int:
+    """Set thread-count environment variables before OpenMP/torch initialize."""
+    limit = cpu_thread_limit()
+    for name in CPU_THREAD_ENV_VARS:
+        os.environ.setdefault(name, str(limit))
+    return limit
 
 
-def _desired_gui_threads(now: float) -> int:
-    if _gui_last_input is None:
-        return ui_idle_thread_count()
-    if now - _gui_last_input >= GUI_IDLE_THRESHOLD_S:
-        return ui_idle_thread_count()
-    return ui_active_thread_count()
-
-
-def gui_idle_thread_count(now: Optional[float] = None) -> int:
-    """Thread cap for the GUI's current activity state, with hysteresis.
-
-    Returns ``UI_ACTIVE_THREADS`` while the user recently interacted and the
-    idle (higher) cap after the GUI has been quiet for ``GUI_IDLE_THRESHOLD_S``.
-    The reported value only changes after the desired regime has been stable
-    for ``THREAD_SWITCH_SETTLE_S``, so an isolated click during a long batch
-    does not rebuild the inference session.
-    """
-    global _desired_threads, _desired_since, _reported_threads
-    now = time.monotonic() if now is None else float(now)
-    desired = _desired_gui_threads(now)
-    if desired != _desired_threads:
-        _desired_threads = desired
-        _desired_since = now
-    if desired != _reported_threads and (
-        now - _desired_since
-    ) >= THREAD_SWITCH_SETTLE_S:
-        _reported_threads = desired
-    return _reported_threads
-
-
-def reset_gui_governor() -> None:
-    """Clear governor state (used by tests and fresh sessions)."""
-    global _gui_last_input, _desired_threads, _desired_since, _reported_threads
-    _gui_last_input = None
-    _desired_threads = None
-    _desired_since = 0.0
-    _reported_threads = low_spec_thread_count()
-
-
-@contextmanager
-def inference_threads(low_spec: bool):
-    """Cap torch threads while running and restore them afterwards.
-
-    Inter-op threads are always pinned to one; high-level concerns such as the
-    GUI keep other threads free. In low-spec mode the intra-op pool is capped
-    too so a CPU-only forward pass cannot starve the UI.
-    """
-    import torch
-
-    previous_interop = None
-    previous_threads = None
-    try:
+def _apply_torch_thread_safeguard(torch_module) -> int:
+    """Cap torch threads once per process and keep inter-op at one."""
+    global _torch_threads_configured
+    limit = cpu_thread_limit()
+    if not _torch_threads_configured:
+        _torch_threads_configured = True
         try:
-            previous_interop = torch.get_num_interop_threads()
-        except RuntimeError:
-            previous_interop = None
-        if low_spec:
-            capped = low_spec_thread_count()
-            try:
-                previous_threads = torch.get_num_threads()
-                torch.set_num_threads(capped)
-            except RuntimeError:
-                previous_threads = None
+            torch_module.set_num_threads(limit)
+        except Exception:
+            logger.debug("Could not cap torch intra-op threads", exc_info=True)
         try:
-            torch.set_num_interop_threads(1)
-        except RuntimeError:
+            torch_module.set_num_interop_threads(1)
+        except Exception:
             pass
-        yield
-    finally:
-        if previous_interop is not None:
-            try:
-                torch.set_num_interop_threads(previous_interop)
-            except RuntimeError:
-                pass
-        if previous_threads is not None:
-            try:
-                torch.set_num_threads(previous_threads)
-            except RuntimeError:
-                pass
+        try:
+            import cv2
+
+            cv2.setNumThreads(1)
+        except Exception:
+            pass
+    return limit
+
+
+def apply_cpu_thread_safeguard() -> int:
+    """Apply the CPU thread cap to env vars, OpenCV and torch."""
+    global _torch_threads_configured
+    limit = set_cpu_thread_env()
+    try:
+        import torch
+    except Exception:
+        return limit
+    try:
+        torch.set_num_threads(limit)
+    except Exception:
+        logger.debug("Could not cap torch intra-op threads", exc_info=True)
+    try:
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
+    try:
+        import cv2
+
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
+    _torch_threads_configured = True
+    return limit
 
 
 # System RAM usage (percent) above which a batch worker reclaims Python garbage.
@@ -272,82 +204,6 @@ def maybe_collect_memory(threshold: float = RAM_PRESSURE_THRESHOLD) -> bool:
     gc.collect()
     logger.info("System RAM at %.0f%%; reclaimed Python objects", percent)
     return True
-
-
-def _system_ram_gb() -> float:
-    """Total physical RAM in GB, or ``0.0`` when it cannot be read.
-
-    Detecting RAM is intentionally dependency-free and best-effort: a value
-    that cannot be read falls through to the other profile fields, and the
-    low-spec decision still uses VRAM/accelerator presence.
-    """
-    try:
-        if sys.platform.startswith('linux'):
-            with open('/proc/meminfo', 'r', encoding='utf-8') as fh:
-                for line in fh:
-                    if line.startswith('MemTotal:'):
-                        return int(line.split()[1]) / (1024 * 1024)
-        elif sys.platform == 'darwin':
-            page_size = os.sysconf('SC_PAGE_SIZE')
-            pages = os.sysconf('SC_PHYS_PAGES')
-            return (pages * page_size) / (1024 ** 3)
-        elif sys.platform == 'win32':
-            import ctypes
-
-            class MemoryStatusEx(ctypes.Structure):
-                _fields_ = [
-                    ('dwLength', ctypes.c_ulong),
-                    ('dwMemoryLoad', ctypes.c_ulong),
-                    ('ullTotalPhys', ctypes.c_ulonglong),
-                    ('ullAvailPhys', ctypes.c_ulonglong),
-                    ('ullTotalPageFile', ctypes.c_ulonglong),
-                    ('ullAvailPageFile', ctypes.c_ulonglong),
-                    ('ullTotalVirtual', ctypes.c_ulonglong),
-                    ('ullAvailVirtual', ctypes.c_ulonglong),
-                    ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
-                ]
-
-            status = MemoryStatusEx()
-            status.dwLength = ctypes.sizeof(MemoryStatusEx)
-            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
-            return status.ullTotalPhys / (1024 ** 3)
-    except Exception:
-        logger.warning("Could not read total system RAM", exc_info=True)
-    return 0.0
-
-
-def detect_hardware_profile() -> HardwareProfile:
-    """Snapshot accelerator, VRAM, RAM and CPU counts.
-
-    Called afresh when a decision matters (dialog open, job start) rather than
-    cached, so a driver change or a copied setting cannot misclassify a
-    machine.
-    """
-    has_cuda = _cuda_available()
-    return HardwareProfile(
-        has_cuda=has_cuda,
-        has_mps=_mps_available(),
-        vram_gb=_cuda_memory_gb(0) if has_cuda else None,
-        ram_gb=_system_ram_gb(),
-        cpu_count=os.cpu_count() or 1,
-    )
-
-
-def is_low_spec(profile: Optional[HardwareProfile] = None) -> bool:
-    """Whether the machine should be restricted to the low-spec preset."""
-    profile = profile or detect_hardware_profile()
-    if not profile.has_cuda:
-        return True
-    if profile.vram_gb is None or profile.vram_gb < LOW_SPEC_MIN_VRAM_GB:
-        return True
-    if 0.0 < profile.ram_gb < LOW_SPEC_MIN_RAM_GB:
-        return True
-    return False
-
-
-def performance_default() -> str:
-    """The performance preset the hardware settles on: 'standard' / 'low_spec'."""
-    return 'low_spec' if is_low_spec() else 'standard'
 
 
 def is_remote_device(preference: str) -> bool:
@@ -464,6 +320,12 @@ def resolve_device(preference: str = DEVICE_AUTO) -> str:
         return DEVICE_REMOTE
 
     if preference == DEVICE_CPU:
+        # A CPU run must have the process thread cap applied even when the
+        # user/job resolves straight to CPU without touching CUDA first.
+        try:
+            _torch()
+        except Exception:
+            pass
         return DEVICE_CPU
 
     if preference == DEVICE_AUTO:

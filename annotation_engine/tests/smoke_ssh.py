@@ -634,7 +634,7 @@ class FakeYoloService:
         return {"task": "detect", "names": {0: "x"}}
 
     def predict(self, image_path, labels, conf, iou,
-                progress_callback=None, *, low_spec=False):
+                progress_callback=None):
         self.paths.append(str(image_path))
         return []
 
@@ -974,19 +974,16 @@ class RefreshDinoService:
 
 refresh_dino = RefreshDinoService()
 _orig_service = window.localGroundingDinoService
-_orig_low = mw_auto.is_low_spec
 window.localGroundingDinoService = (
-    lambda device, low_spec=False: refresh_dino
+    lambda device=None, remote_config=None: refresh_dino
 )
-mw_auto.is_low_spec = lambda: False
 window._runBackgroundJob = _run_now
 window.runGroundingDINO({
     "prompts": ["cat"], "threshold": 0.3, "scope": "all",
-    "device": "cpu", "low_spec": False,
+    "device": "cpu",
 })
 window._runBackgroundJob = _orig_run_job
 window.localGroundingDinoService = _orig_service
-mw_auto.is_low_spec = _orig_low
 app.processEvents()
 
 check("auto-annotate over SSH processed every image",
@@ -1036,51 +1033,30 @@ check("SSH unannotated scope reads saved shapes, not checkpoints",
           "unannotated", engine="grounding_dino"
       ))
 
-from annotation_engine.services.device import HardwareProfile
 from annotation_engine.ui.dialogs.auto_annotate import AutoAnnotateDialog
-import annotation_engine.ui.dialogs.auto_annotate.grounding_dino_tab as gdino_tab_mod
-import annotation_engine.ui.dialogs.auto_annotate.performance as perf_mod
 
-_real_gdino_profile = gdino_tab_mod.detect_hardware_profile
-_real_gdino_low = gdino_tab_mod.is_low_spec
-_real_perf_profile = perf_mod.detect_hardware_profile
-_real_perf_low = perf_mod.is_low_spec
-gdino_tab_mod.detect_hardware_profile = lambda: HardwareProfile(
-    True, False, 6.0, 16.0, 8,
-)
-gdino_tab_mod.is_low_spec = lambda profile=None: False
-perf_mod.detect_hardware_profile = lambda: HardwareProfile(
-    True, False, 6.0, 16.0, 8,
-)
-perf_mod.is_low_spec = lambda profile=None: False
-try:
-    ssh_dialog = AutoAnnotateDialog(project_id=pid_refresh)
-    app.processEvents()
-    ssh_gdino_idx = ssh_dialog.gdino_scope.findData("unannotated")
-    ssh_yolo_idx = ssh_dialog.yolo_scope.findData("unannotated")
-    check("SSH Grounding DINO count reads saved shapes",
-          ssh_dialog.gdino_scope.itemText(ssh_gdino_idx)
-          == "Unannotated images (1)",
-          ssh_dialog.gdino_scope.itemText(ssh_gdino_idx))
-    check("SSH YOLO count reads saved shapes",
-          ssh_dialog.yolo_scope.itemText(ssh_yolo_idx)
-          == "Unannotated images (1)",
-          ssh_dialog.yolo_scope.itemText(ssh_yolo_idx))
-    dbm.save_annotation(f1_id, {"shapes": []})
-    ssh_dialog.updateScopeCounts()
-    check("SSH unannotated count refreshes after shape removal",
-          ssh_dialog.gdino_scope.itemText(ssh_gdino_idx)
-          == "Unannotated images (2)"
-          and ssh_dialog.yolo_scope.itemText(ssh_yolo_idx)
-          == "Unannotated images (2)",
-          (ssh_dialog.gdino_scope.itemText(ssh_gdino_idx),
-           ssh_dialog.yolo_scope.itemText(ssh_yolo_idx)))
-    ssh_dialog.close()
-finally:
-    gdino_tab_mod.detect_hardware_profile = _real_gdino_profile
-    gdino_tab_mod.is_low_spec = _real_gdino_low
-    perf_mod.detect_hardware_profile = _real_perf_profile
-    perf_mod.is_low_spec = _real_perf_low
+ssh_dialog = AutoAnnotateDialog(project_id=pid_refresh)
+app.processEvents()
+ssh_gdino_idx = ssh_dialog.gdino_scope.findData("unannotated")
+ssh_yolo_idx = ssh_dialog.yolo_scope.findData("unannotated")
+check("SSH Grounding DINO count reads saved shapes",
+      ssh_dialog.gdino_scope.itemText(ssh_gdino_idx)
+      == "Unannotated images (1)",
+      ssh_dialog.gdino_scope.itemText(ssh_gdino_idx))
+check("SSH YOLO count reads saved shapes",
+      ssh_dialog.yolo_scope.itemText(ssh_yolo_idx)
+      == "Unannotated images (1)",
+      ssh_dialog.yolo_scope.itemText(ssh_yolo_idx))
+dbm.save_annotation(f1_id, {"shapes": []})
+ssh_dialog.updateScopeCounts()
+check("SSH unannotated count refreshes after shape removal",
+      ssh_dialog.gdino_scope.itemText(ssh_gdino_idx)
+      == "Unannotated images (2)"
+      and ssh_dialog.yolo_scope.itemText(ssh_yolo_idx)
+      == "Unannotated images (2)",
+      (ssh_dialog.gdino_scope.itemText(ssh_gdino_idx),
+       ssh_dialog.yolo_scope.itemText(ssh_yolo_idx)))
+ssh_dialog.close()
 
 window.annotations_dirty = False
 window.close()
